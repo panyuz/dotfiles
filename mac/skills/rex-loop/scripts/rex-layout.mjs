@@ -2,27 +2,36 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { ratiosFor } from './rex-repair.mjs';
 const exec = promisify(execFile);
 
+const near = (a, b, tol = 0.02) => Number.isFinite(a) && Math.abs(a - b) <= tol;
+
+// `override` sets the target ratio per level, outermost first. Defaults keep
+// the deployed shapes (0.5 / 0.5 / 0.42+1/3+0.5).
 // Accept only the precise layout built by this script; never rearrange unknown panes.
-export function plan(layout, main, peers) {
+export function plan(layout, main, peers, override = []) {
   if (!main || new Set([main, ...peers]).size !== peers.length + 1) throw Error('pane ID 缺失或重复');
   if (peers.length > 2) throw Error('本 tab 已达四 pane 上限');
+  const now = ratiosFor(peers.length + 1, override);
+  const next = ratiosFor(peers.length + 2, override);
+  // `rex split --ratio` gives the new block its share, so invert the target.
+  const createRatio = Math.round((1 - next[peers.length]) * 1000) / 10;
   if (peers.length === 0) {
     if (layout?.block_id !== main) throw Error('主 pane 不是单独布局；拒绝修改');
-    return { anchor: main, direction: 'right', ratio: 50 };
+    return { anchor: main, direction: 'right', ratio: createRatio };
   }
   const root = layout?.split;
-  if (root?.direction !== 'horizontal' || root.before?.block_id !== main || !Number.isFinite(root.ratio) || Math.abs(root.ratio - 0.5) > 0.02) throw Error('主 pane 不在左侧或比例不符；拒绝修改');
+  if (root?.direction !== 'horizontal' || root.before?.block_id !== main || !near(root.ratio, now[0])) throw Error('主 pane 不在左侧或比例不符；拒绝修改');
   const right = root.after;
   if (peers.length === 1) {
     if (right?.block_id !== peers[0]) throw Error('右侧 pane 与登记不符');
-    return { anchor: peers[0], direction: 'below', ratio: 50 };
+    return { anchor: peers[0], direction: 'below', ratio: createRatio };
   }
-  if (right?.split?.direction !== 'vertical' || !Number.isFinite(right.split.ratio) || Math.abs(right.split.ratio - 0.5) > 0.02 || right.split.before?.block_id !== peers[0] || right.split.after?.block_id !== peers[1]) throw Error('右侧布局与登记不符');
-  return { anchor: peers[1], direction: 'below', ratio: 50, rebalance: [
-    { before_block_id: peers[0], after_block_id: peers[1], direction: 'vertical', ratio: 1 / 3 },
-    { before_block_id: main, after_block_id: peers[0], direction: 'horizontal', ratio: 0.42 },
+  if (right?.split?.direction !== 'vertical' || !near(right.split.ratio, now[1]) || right.split.before?.block_id !== peers[0] || right.split.after?.block_id !== peers[1]) throw Error('右侧布局与登记不符');
+  return { anchor: peers[1], direction: 'below', ratio: createRatio, rebalance: [
+    { before_block_id: peers[0], after_block_id: peers[1], direction: 'vertical', ratio: next[1] },
+    { before_block_id: main, after_block_id: peers[0], direction: 'horizontal', ratio: next[0] },
   ] };
 }
 
@@ -33,7 +42,7 @@ async function rex(args) {
   } catch (e) { throw Error(`rex 失败（${e.code ?? 'unknown'}）：${String(e.stderr || e.message).trim().slice(0, 300)}`); }
 }
 
-export async function addPane({ session, main, peers, cwd, label, command }, call = rex) {
+export async function addPane({ session, main, peers, cwd, label, command, ratios = [] }, call = rex) {
   if (!session || !main || !cwd?.startsWith('/') || !label || !command?.length) throw Error('缺少 session、主 pane、绝对 cwd、标签或命令');
   const [view, inspected] = await Promise.all([
     call(['session', 'inspect', session, '--json']),
@@ -45,7 +54,8 @@ export async function addPane({ session, main, peers, cwd, label, command }, cal
   const layer = window.layers[0];
   const ids = layer.blocks?.map(b => b.block_id) ?? [];
   if (ids.length !== peers.length + 1 || ids.some(id => ![main, ...peers].includes(id))) throw Error('存在未登记 pane 或数量不符');
-  const p = plan(layer.layout, main, peers);
+  const p = plan(layer.layout, main, peers, ratios);
+  const next = ratiosFor(peers.length + 2, ratios);
   // A third peer needs a documented resize API; validate schema before creating.
   if (p.rebalance) {
     const api = await call(['api', 'describe', 'session.resize_pane', '--json']);
@@ -66,9 +76,14 @@ export async function addPane({ session, main, peers, cwd, label, command }, cal
     const blocks = layer?.blocks?.map(b => b.block_id) ?? [];
     if (blocks.length !== peers.length + 2 || ![main, ...peers, child].every(id => blocks.includes(id))) throw Error('最终 pane 清单不符');
     const root = layer.layout?.split;
-    const expectedRatio = peers.length === 2 ? 0.42 : 0.5;
-    if (root?.direction !== 'horizontal' || root.before?.block_id !== main || !Number.isFinite(root.ratio) || Math.abs(root.ratio - expectedRatio) > 0.02) throw Error('最终主 pane 布局或比例不符');
-    if (peers.length === 2 && (root.after?.split?.direction !== 'vertical' || !Number.isFinite(root.after.split.ratio) || Math.abs(root.after.split.ratio - 1 / 3) > 0.02)) throw Error('最终右侧三层布局不符');
+    if (root?.direction !== 'horizontal' || root.before?.block_id !== main || !near(root.ratio, next[0])) throw Error('最终主 pane 布局或比例不符');
+    if (peers.length === 2) {
+      const right = root.after?.split;
+      if (right?.direction !== 'vertical' || !near(right.ratio, next[1])) throw Error('最终右侧三层布局不符');
+      // Level 2 comes from the split's own --ratio; verify it like the work tab does.
+      const inner = right.after?.split;
+      if (!inner || inner.direction !== 'vertical' || !near(inner.ratio, next[2]) || inner.before?.block_id !== peers[1] || inner.after?.block_id !== child) throw Error('最终第四 pane 末层比例或顺序不符');
+    }
     return { ok: true, session_id: session, window_id: windowId, block_id: child, anchor_id: p.anchor, layout: layer.layout };
   } catch (e) {
     return { ok: false, stage: 'post_create', session_id: session, window_id: windowId, block_id: child, error: e.message, instruction: '保留 pane，检查布局；不要重复创建' };

@@ -6,6 +6,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import { ratiosFor } from './rex-repair.mjs';
 const exec = promisify(execFile);
 
 export const MAX_PANES = 4;
@@ -14,25 +15,27 @@ export const LABEL_PREFIX = '🐙sub';
 const near = (a, b, tol = 0.02) => Number.isFinite(a) && Math.abs(a - b) <= tol;
 
 // Validate the exact layout this script builds. Unknown shapes are refused.
-export function checkLayout(layout, anchor, peers) {
+// `override` sets the target ratio per level, outermost first.
+export function checkLayout(layout, anchor, peers, override = []) {
   if (!anchor) throw Error('缺少锚点 pane');
   if (new Set([anchor, ...peers]).size !== peers.length + 1) throw Error('pane ID 缺失或重复');
   if (peers.length + 2 > MAX_PANES) throw Error(`本 tab 已达 ${MAX_PANES} pane 上限`);
+  const now = ratiosFor(peers.length + 1, override);
   if (peers.length === 0) {
     if (layout?.block_id !== anchor || layout?.split) throw Error('工作 tab 不是单 pane 全屏布局；拒绝修改');
     return;
   }
   const root = layout?.split;
   if (peers.length === 1) {
-    if (root?.direction !== 'horizontal' || !near(root.ratio, 0.5)) throw Error('两 pane 布局不是水平 50/50；拒绝修改');
+    if (root?.direction !== 'horizontal' || !near(root.ratio, now[0])) throw Error('两 pane 布局不是水平 50/50；拒绝修改');
     if (root.before?.block_id !== peers[0] || root.before?.split || root.after?.block_id !== anchor || root.after?.split) throw Error('两 pane 的 pane 清单或形状不符');
     return;
   }
   if (peers.length === 2) {
-    if (root?.direction !== 'horizontal' || !near(root.ratio, 0.5)) throw Error('三 pane 布局根分割不是水平 50/50；拒绝修改');
+    if (root?.direction !== 'horizontal' || !near(root.ratio, now[0])) throw Error('三 pane 布局根分割不是水平 50/50；拒绝修改');
     if (root.before?.block_id !== peers[0] || root.before?.split) throw Error('三 pane 左列不是单个 pane');
     const right = root.after?.split;
-    if (right?.direction !== 'vertical' || !near(right.ratio, 0.5)) throw Error('三 pane 右列不是垂直 50/50；拒绝修改');
+    if (right?.direction !== 'vertical' || !near(right.ratio, now[1])) throw Error('三 pane 右列不是垂直 50/50；拒绝修改');
     if (root.after?.block_id || right.before?.block_id !== peers[1] || right.before?.split || right.after?.block_id !== anchor || right.after?.split) throw Error('三 pane 的 pane 清单或形状不符');
     return;
   }
@@ -40,32 +43,36 @@ export function checkLayout(layout, anchor, peers) {
 }
 
 // Plan the next split inside an agent work tab.
-export function planWorktab(layout, anchor, peers) {
-  checkLayout(layout, anchor, peers);
-  if (peers.length === 0) return { anchor, direction: 'right', ratio: 50 };
-  if (peers.length === 1) return { anchor, direction: 'below', ratio: 50 };
-  return { anchor, direction: 'below', ratio: 50, rebalance: [
-    { before_block_id: peers[1], after_block_id: anchor, direction: 'vertical', ratio: 1 / 3 },
-    { before_block_id: peers[0], after_block_id: peers[1], direction: 'horizontal', ratio: 0.42 },
+export function planWorktab(layout, anchor, peers, override = []) {
+  checkLayout(layout, anchor, peers, override);
+  const next = ratiosFor(peers.length + 2, override);
+  // `rex split --ratio` gives the new block its share, so invert the target.
+  const createRatio = Math.round((1 - next[peers.length]) * 1000) / 10;
+  if (peers.length === 0) return { anchor, direction: 'right', ratio: createRatio };
+  if (peers.length === 1) return { anchor, direction: 'below', ratio: createRatio };
+  return { anchor, direction: 'below', ratio: createRatio, rebalance: [
+    { before_block_id: peers[1], after_block_id: anchor, direction: 'vertical', ratio: next[1] },
+    { before_block_id: peers[0], after_block_id: peers[1], direction: 'horizontal', ratio: next[0] },
   ] };
 }
 
-export function checkFinalLayout(layout, anchor, peers, child) {
+export function checkFinalLayout(layout, anchor, peers, child, override = []) {
+  const next = ratiosFor(peers.length + 2, override);
   if (peers.length === 0) {
-    if (!near(layout?.split?.ratio, 0.5) || layout.split.direction !== 'horizontal' || layout.split.before?.block_id !== anchor || layout.split.after?.block_id !== child) throw Error('两 pane 最终布局不符');
+    if (!near(layout?.split?.ratio, next[0]) || layout.split.direction !== 'horizontal' || layout.split.before?.block_id !== anchor || layout.split.after?.block_id !== child) throw Error('两 pane 最终布局不符');
     return;
   }
   if (peers.length === 1) {
     const r = layout?.split;
-    if (!r || r.direction !== 'horizontal' || !near(r.ratio, 0.5) || r.before?.block_id !== peers[0] || r.after?.split?.direction !== 'vertical' || !near(r.after.split.ratio, 0.5) || r.after.split.before?.block_id !== anchor || r.after.split.after?.block_id !== child) throw Error('三 pane 最终布局不符');
+    if (!r || r.direction !== 'horizontal' || !near(r.ratio, next[0]) || r.before?.block_id !== peers[0] || r.after?.split?.direction !== 'vertical' || !near(r.after.split.ratio, next[1]) || r.after.split.before?.block_id !== anchor || r.after.split.after?.block_id !== child) throw Error('三 pane 最终布局不符');
     return;
   }
   const r = layout?.split;
   const right = r?.after?.split;
-  if (!r || r.direction !== 'horizontal' || !near(r.ratio, 0.42) || r.before?.block_id !== peers[0]) throw Error('四 pane 根分割不符');
-  if (!right || right.direction !== 'vertical' || !near(right.ratio, 1 / 3) || right.before?.block_id !== peers[1]) throw Error('四 pane 右列比例不符');
+  if (!r || r.direction !== 'horizontal' || !near(r.ratio, next[0]) || r.before?.block_id !== peers[0]) throw Error('四 pane 根分割不符');
+  if (!right || right.direction !== 'vertical' || !near(right.ratio, next[1]) || right.before?.block_id !== peers[1]) throw Error('四 pane 右列比例不符');
   const inner = right.after?.split;
-  if (!inner || inner.direction !== 'vertical' || !near(inner.ratio, 0.5) || inner.before?.block_id !== anchor || inner.after?.block_id !== child) throw Error('四 pane 末层不符');
+  if (!inner || inner.direction !== 'vertical' || !near(inner.ratio, next[2]) || inner.before?.block_id !== anchor || inner.after?.block_id !== child) throw Error('四 pane 末层不符');
 }
 
 async function rex(args) {
@@ -138,7 +145,7 @@ export async function createWorktab({ session, main, label, cwd, command }, call
 }
 
 // Add one more agent pane to an existing work tab. peers must list every other pane.
-export async function addAgent({ session, main, window, anchor, peers, label, cwd, command }, call = rex) {
+export async function addAgent({ session, main, window, anchor, peers, label, cwd, command, ratios = [] }, call = rex) {
   if (!session || !main || !window || !anchor || !label || !cwd?.startsWith('/') || !command?.length) throw Error('缺少 session、回报 block、window、锚点、标签、绝对 cwd 或命令');
   const view = await inspectSession(session, call);
   const mainBlock = (await call(['block', 'inspect', '-s', session, main, '--json']))?.block;
@@ -150,7 +157,7 @@ export async function addAgent({ session, main, window, anchor, peers, label, cw
   const layer = tiledLayer(w);
   const ids = layer.blocks?.map(b => b.block_id) ?? [];
   if (ids.length !== peers.length + 1 || ids.some(id => ![anchor, ...peers].includes(id))) throw Error('存在未登记 pane 或数量不符；拒绝修改');
-  const p = planWorktab(layer.layout, anchor, peers);
+  const p = planWorktab(layer.layout, anchor, peers, ratios);
   if (p.rebalance) {
     const api = await call(['api', 'describe', 'session.resize_pane', '--json']);
     const schema = api.input_schema;
@@ -173,7 +180,7 @@ export async function addAgent({ session, main, window, anchor, peers, label, cw
     const done = tiledLayer(finalWindow);
     const blocks = done.blocks?.map(b => b.block_id) ?? [];
     if (blocks.length !== peers.length + 2 || ![anchor, ...peers, child].every(id => blocks.includes(id))) throw Error('最终 pane 清单不符');
-    checkFinalLayout(done.layout, anchor, peers, child);
+    checkFinalLayout(done.layout, anchor, peers, child, ratios);
     const focusAfter = finalView.active_window_id;
     return { ok: true, session_id: session, window_id: window, block_id: child, anchor_id: p.anchor, report_block: main, panes: blocks.length, layout: done.layout, focus: { before: focusBefore, after: focusAfter, changed: focusBefore !== focusAfter } };
   } catch (e) {

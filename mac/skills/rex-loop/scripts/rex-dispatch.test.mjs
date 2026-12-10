@@ -31,6 +31,8 @@ function world({ windows, active = 'w0', onSplit, onWindow, fail, splitIds = ['n
   const w = { windows, active, calls: [], splits: 0, news: 0, fail };
   w.call = async a => {
     w.calls.push(a);
+    if (a[0] === 'whoami') return { session_id: 'session:s', window_id: 'w0', block_id: 'm' };
+    if (a[0] === 'capture') return { ok: true, raw: 'Pi 1.8.0\nmagpie/auto/deepseek-flash (low)\nReady' };
     if (a[0] === 'session') return { session_id: 'session:s', active_window_id: w.active, windows: w.windows };
     if (a[0] === 'block') {
       const id = a[4];
@@ -113,7 +115,10 @@ describe('主 tab 机械布局（0/1/2/3 位代理）', () => {
     const nw = w.calls.find(a => a[0] === 'window');
     expect(nw).toContain('--focus=false');
     expect(nw[nw.indexOf('--') + 1]).toBe('pi');
-    expect(nw[nw.length - 1]).toBe('首任务原文');
+    // 首任务后面追加了 Rex 命令块；位置参数以 -- 分隔。
+    expect(nw[nw.length - 1].startsWith('首任务原文')).toBe(true);
+    expect(nw[nw.length - 1]).toContain('rex-report.mjs');
+    expect(nw[nw.length - 1]).toContain("--task-id '新代理'");
   });
 });
 
@@ -204,10 +209,10 @@ describe('拒绝路径（不创建资源）', () => {
     expect(w.calls.some(a => a[0] === 'split')).toBe(false);
   });
 
-  test('用户自定义布局（比例 0.6）→ layout-mismatch，不调整', async () => {
+  test('用户自定义布局（比例 0.6）且 --repair=none → layout-mismatch，不调整', async () => {
     const custom = win('w0', ['m', 'p1'], h(0.6, leaf('m'), leaf('p1')), 'main');
     const w = world({ windows: [custom] });
-    const out = await dispatch(opts({ panes: ['p1'] }), w.call);
+    const out = await dispatch(opts({ panes: ['p1'], repair: 'none' }), w.call);
     expect(out.code).toBe('layout-mismatch');
     expect(w.calls.some(a => a[0] === 'split')).toBe(false);
   });
@@ -369,33 +374,38 @@ describe('输入契约', () => {
     expect(() => buildCommand({}, 'L')).toThrow(/缺少 --task/);
   });
 
-  test('B1 默认 Pi 旗标：model 与 thinking 显式传入', () => {
-    expect(DEFAULT_PI_ARGS).toEqual(['--model', 'magpie/auto/deepseek-flash', '--thinking', 'high']);
+  test('B1 默认 Pi 旗标：model 与 thinking(low) 显式传入', () => {
+    expect(DEFAULT_PI_ARGS).toEqual(['--auto-approve', '--model', 'magpie/auto/deepseek-flash', '--thinking', 'low']);
     const argv = buildCommand({ task: '首任务' }, '🐙sub｜A');
-    expect(argv).toEqual(['pi', '--name', '🐙sub｜A', '--model', 'magpie/auto/deepseek-flash', '--thinking', 'high', '首任务']);
-    expect(requestedFlags(argv)).toEqual({ model: 'magpie/auto/deepseek-flash', thinking: 'high' });
+    expect(argv).toEqual(['pi', '--name', '🐙sub｜A', '--auto-approve', '--model', 'magpie/auto/deepseek-flash', '--thinking', 'low', '--', '首任务']);
+    expect(requestedFlags(argv)).toEqual({ model: 'magpie/auto/deepseek-flash', thinking: 'low' });
     expect(argv[argv.length - 1]).toBe('首任务');
+    expect(argv[argv.length - 2]).toBe('--');
   });
 
   test('B1 覆盖：--arg 同名旗标替换默认值，其余追加', () => {
-    expect(mergeArgs(DEFAULT_PI_ARGS, ['--model', 'x/y'])).toEqual(['--thinking', 'high', '--model', 'x/y']);
-    expect(mergeArgs(DEFAULT_PI_ARGS, ['--thinking=low'])).toEqual(['--model', 'magpie/auto/deepseek-flash', '--thinking=low']);
+    expect(mergeArgs(DEFAULT_PI_ARGS, ['--model', 'x/y'])).toEqual(['--auto-approve', '--thinking', 'low', '--model', 'x/y']);
+    expect(mergeArgs(DEFAULT_PI_ARGS, ['--thinking=high'])).toEqual(['--auto-approve', '--model', 'magpie/auto/deepseek-flash', '--thinking=high']);
+    // 无值开关不吞掉下一个旗标。
+    expect(mergeArgs(DEFAULT_PI_ARGS, ['--auto-approve'])).toEqual(['--model', 'magpie/auto/deepseek-flash', '--thinking', 'low', '--auto-approve']);
     const o = parseArgs(['--session', 's', '--main', 'm', '--task-dir', '/t', '--role', 'A', '--arg', '--thinking', '--arg', 'max', '--task', 'T']);
     const argv = buildCommand(o, o.label);
     expect(requestedFlags(argv)).toEqual({ model: 'magpie/auto/deepseek-flash', thinking: 'max' });
     expect(argv[argv.length - 1]).toBe('T');
+    expect(argv[argv.length - 2]).toBe('--');
     expect(() => parseArgs(['--role', 'A', '--arg'])).toThrow(/缺少值/);
   });
 
   test('B1 输出 requested 但要求启动后独立核对', async () => {
     const w = world({ windows: [main1()], onSplit: s => { s.windows = [win('w0', ['m', 'n1'], h(0.5, leaf('m'), leaf('n1')), 'main')]; } });
     const out = await dispatch(opts(), w.call);
-    expect(out.requested).toEqual({ model: 'magpie/auto/deepseek-flash', thinking: 'high' });
+    expect(out.requested).toEqual({ model: 'magpie/auto/deepseek-flash', thinking: 'low' });
     expect(out.verify_after_start).toContain('独立核对');
     const sp = w.calls.find(a => a[0] === 'split');
     expect(sp).toContain('--model');
     expect(sp.join(' ')).toContain('magpie/auto/deepseek-flash');
-    expect(sp[sp.length - 1]).toBe('首任务原文');
+    expect(sp[sp.length - 1].startsWith('首任务原文')).toBe(true);
+    expect(sp[sp.length - 2]).toBe('--');
   });
 
   test('M1 同一 pane 重复登记在解析阶段就拒绝', () => {
@@ -526,21 +536,22 @@ describe('B2 错误码按真实退出码分类', () => {
 
 // ---------- N1 / N2 / N4: closeout fixes ----------
 describe('N1 pi 绝对路径也注入默认旗标', () => {
-  test('basename 为 pi 时保留默认 model/thinking', () => {
+  test('basename 为 pi 时保留默认 model/thinking(low)', () => {
     const abs = buildCommand({ proc: '/usr/local/bin/pi', task: 'T' }, 'L');
-    expect(abs).toEqual(['/usr/local/bin/pi', '--name', 'L', '--model', 'magpie/auto/deepseek-flash', '--thinking', 'high', 'T']);
-    expect(requestedFlags(abs)).toEqual({ model: 'magpie/auto/deepseek-flash', thinking: 'high' });
+    expect(abs).toEqual(['/usr/local/bin/pi', '--name', 'L', '--auto-approve', '--model', 'magpie/auto/deepseek-flash', '--thinking', 'low', '--', 'T']);
+    expect(requestedFlags(abs)).toEqual({ model: 'magpie/auto/deepseek-flash', thinking: 'low' });
   });
 
-  test('非 pi 程序不注入', () => {
+  test('非 pi 程序不注入 Pi 专用旗标', () => {
+    // `--name` is a Pi flag; another program may reject it.
     const other = buildCommand({ proc: '/opt/bin/pi-agent', task: 'T' }, 'L');
-    expect(other).toEqual(['/opt/bin/pi-agent', '--name', 'L', 'T']);
-    expect(buildCommand({ proc: 'sh', args: ['-c', 'x'], task: 'T' }, 'L')).toEqual(['sh', '--name', 'L', '-c', 'x', 'T']);
+    expect(other).toEqual(['/opt/bin/pi-agent', 'T']);
+    expect(buildCommand({ proc: 'sh', args: ['-c', 'x'], task: 'T' }, 'L')).toEqual(['sh', '-c', 'x', 'T']);
   });
 
   test('绝对路径 pi 也能被 --arg 覆盖', () => {
-    const o = parseArgs(['--role', 'A', '--proc', '/usr/bin/pi', '--arg', '--thinking', '--arg', 'low', '--task', 'T']);
-    expect(requestedFlags(buildCommand(o, o.label))).toEqual({ model: 'magpie/auto/deepseek-flash', thinking: 'low' });
+    const o = parseArgs(['--role', 'A', '--proc', '/usr/bin/pi', '--arg', '--thinking', '--arg', 'high', '--task', 'T']);
+    expect(requestedFlags(buildCommand(o, o.label))).toEqual({ model: 'magpie/auto/deepseek-flash', thinking: 'high' });
   });
 });
 
@@ -579,5 +590,63 @@ describe('N4 超时环境变量校验', () => {
     }
     expect(parseTimeout('abc', 500).ms).toBe(500);
     expect(parseTimeout('abc', 500).error).toContain('回退 500');
+  });
+});
+
+describe('低思考改造新增选项（--thinking / 省略 --session / --receipt / --verify）', () => {
+  test('--thinking 快捷参数覆盖默认 low，且 --arg 后传优先', () => {
+    const o1 = parseArgs(['--role', 'A', '--thinking', 'high', '--task', 'T']);
+    expect(requestedFlags(buildCommand(o1, o1.label))).toEqual({ model: 'magpie/auto/deepseek-flash', thinking: 'high' });
+
+    const o2 = parseArgs(['--role', 'A', '--thinking', 'high', '--arg', '--thinking', '--arg', 'max', '--task', 'T']);
+    expect(requestedFlags(buildCommand(o2, o2.label))).toEqual({ model: 'magpie/auto/deepseek-flash', thinking: 'max' });
+  });
+
+  test('省略 --session 时自动通过 rex whoami --json 解析 session_id', async () => {
+    const w = world({ windows: [main1()], onSplit: s => { s.windows = [win('w0', ['m', 'n1'], h(0.5, leaf('m'), leaf('n1')), 'main')]; } });
+    const out = await dispatch(opts({ session: undefined }), w.call);
+    expect(out.ok).toBe(true);
+    expect(out.session_id).toBe('session:s');
+    expect(w.calls[0]).toEqual(['whoami', '--json']);
+  });
+
+  test('whoami 失败且未传 --session 时报 usage 缺少 --session', async () => {
+    const call = async a => {
+      if (a[0] === 'whoami') throw Error('server down');
+      throw Error('unexpected');
+    };
+    const out = await dispatch(opts({ session: undefined }), call);
+    expect(out.ok).toBe(false);
+    expect(out.code).toBe('usage');
+  });
+
+  test('--receipt 与 --attempt-id 注入首任务命令块，自动启用 --wait-safe', async () => {
+    const w = world({ windows: [main1()], onSplit: s => { s.windows = [win('w0', ['m', 'n1'], h(0.5, leaf('m'), leaf('n1')), 'main')]; } });
+    const out = await dispatch(opts({ receipt: '/task/receipts/T1-A2.json', attemptId: 'A2' }), w.call);
+    expect(out.ok).toBe(true);
+    const sp = w.calls.find(a => a[0] === 'split');
+    const briefText = sp[sp.length - 1];
+    expect(briefText).toContain(`--attempt-id 'A2' --receipt '/task/receipts/T1-A2.json' --wait-safe`);
+    expect(briefText).toContain('止损红线');
+  });
+
+  test('parseArgs 拒绝相对 --receipt 路径与非法 --verify-wait-ms', () => {
+    expect(() => parseArgs(['--role', 'A', '--receipt', 'rel.json'])).toThrow(/绝对路径/);
+    expect(() => parseArgs(['--role', 'A', '--verify-wait-ms', '-1'])).toThrow(/非负整数/);
+  });
+
+  test('--verify 创建成功后抓屏并返回 verified 预览', async () => {
+    let slept = 0;
+    const w = world({ windows: [main1()], onSplit: s => { s.windows = [win('w0', ['m', 'n1'], h(0.5, leaf('m'), leaf('n1')), 'main')]; } });
+    const o = parseArgs(['--session', 's', '--main', 'm', '--task-dir', '/task', '--role', 'A', '--task', 'T', '--verify', '--verify-wait-ms', '1200']);
+    const out = await dispatch(o, w.call, { sleep: async ms => { slept += ms; } });
+    expect(out.ok).toBe(true);
+    expect(slept).toBe(1200);
+    expect(out.verified).toEqual({
+      ok: true,
+      lines: 3,
+      preview: 'Pi 1.8.0\nmagpie/auto/deepseek-flash (low)\nReady',
+    });
+    expect(out.verify_after_start).toContain('--verify');
   });
 });
