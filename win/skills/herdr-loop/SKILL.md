@@ -1,164 +1,99 @@
 ---
 name: herdr-loop
-description: Windows 侧 hc 长任务循环（默认 magpie/group/deepseek-flash）。子进程写文件落盘并主动 hc send 回报驱动，主代理设计、验收并用 TODO 活页持续推进。
+description: Windows 的 hc 长任务循环，可选本地 herdr-app 窗口操作。子代理以文件回报，主代理拆分、验收并维护 TODO。仅在用户调用时使用。
 disable-model-invocation: true
 ---
 
 # Herdr Loop（Windows）
 
-仅在用户明确调用时执行，可附任务书或已有 `TODO.md` 路径。本技能适配 Windows 本机场景，以及 **Mac 通过 `herdr-app` 操控 Windows（`panpc`）上 Pi 代理** 的跨端协作。
+用户明确调用本技能时，授权在当前任务范围内派发。子代理不得再派发。主代理负责设计、纠偏和验收；长任务交给 `hc` 中的交互式代理。需要短小辅助任务时可用 `pi-subagents`，先读其 skill；不混用等待机制。
 
-主代理负责设计、拆分、纠偏与验收；长任务交给 `hc` 终端中的快速模型执行，减少主代理 token 消耗。主代理可按需调用 `pi-subagents` 的 `scout`、`worker`、`recorder` 处理短小独立任务（先读 `pi-subagents` skill 并给足上下文）。辅助任务不替代 `hc` 长任务，也不混用等待机制。
+派发 `pi-subagents` 时用 `label` 写 2–4 个中文词的任务名（可按角色：调研/实现/复核），直接、并行、workflow 都传；`label` 只进状态数据的子步骤与 TUI 任务明细行，不改子会话名（仍是路由名），也不用文件名当标签。
 
-## 1. 授权、模型与思考档位
+用户指定模型优先。默认 `magpie/group/deepseek-flash`，不用 `magpie/auto/deepseek-flash`。简单执行用 `--thinking low`；复杂调研或排错按需提高。启动后核实实际模型与思考强度；footer 不证明上游参数或速度。启动失败或模型不可用时停止并报告，不换模型或 CLI。
 
-- 用户明确调用本技能，即授权在当前任务范围内派发；授权不扩展到无关任务或子代理再派发。
-- 用户指定模型优先。Windows 默认模型为 `magpie/group/deepseek-flash`，**不要写 `magpie/auto/deepseek-flash`**。
-- 模型不可用或启动失败时停止并报告，不静默换模型或 CLI。
-- **思考强度分档**：确定性执行、调研与状态记录默认 `--thinking low`；仅复杂推理或深度排错显式升 `--thinking high`（必要时 `max`）。注意 footer 实际显示可能与参数不同（例如 `--thinking medium` 可能显示 `high`），以启动后实测核实为准。
+## 0. 自动选路（扩展读取的固定段）
 
-## 2. 命名与 TODO
+`pi-orchestrator` 扩展在 delegate 主会话里读取本段标记，作为本机 Herdr 侧唯一的选路规则。扩展未安装、本段缺失、标记重复或超长时，扩展不注入本段；此时按本文件其余章节与 `hc` 原生流程执行，不报错也不伪造调用。
 
-显示名用“emoji + 任务概要”，例如 `🔧 PC Tailscale 修复`。名称只用于显示和检索；派发、回报与恢复一律使用已核实的完整终端地址。
+<!-- pi-orchestrator:herdr-routing:begin -->
+- `HC_TERMINAL_ID` 有值时，需人工接管、跨主机或长循环的执行走 `herdr_loop`；工具未注册时改用本文件的原生 `hc` 流程。
+- 3 分钟内、只读调研用后台 `subagent` scout；单点文件增删改与短文档用后台 `worker`；`TODO.md` 活页用 `recorder`。
+- `herdr_loop` 只有五个动作：`context` 核坐标、`status` 看 peer 与报告、`dispatch` 派同机 peer、`followup` 向本次已建 peer 发一条文本、`rename` 改当前已核验 tab 名并同步本 Pi 会话名。
+- 先 `context` 再 `dispatch`；`taskDir` 用任意真实存在、可读可进入的绝对目录，报告与回执写在该目录内，不绑定项目。记下返回的 `report` 与 `receipt` 路径，用 `status` 或 peer 主动回报推进，不循环 `hc wait`。
+- peer 只执行与回报，不再派发；`blocked` 要问用户，不加 `--force`。
+- 只跟进本次确认创建的 peer；创建结果未知时先 `context` 对账，不重派。
+<!-- pi-orchestrator:herdr-routing:end -->
 
-- 先用 `$HC_TERMINAL_ID` 与 `hc get <主终端>` 核对主代理地址，不按焦点猜测。
-- 主代理 Pi 会话改成该名称：优先用会话改名工具；不可用时请用户执行 `/name <名称>` 或按 Ctrl+R。不向主代理自身终端发送 `/name`，不直接改会话文件。
-- **Mac 远控与本机窗口边界**：仅当本机存在运行中的 `herdr-app` 窗口时，用 `herdr-app ls` 核对 space/tab/pane ID，并对主代理专属 tab 执行 `herdr-app do tab.rename --id <tab ID> --name '<emoji 任务概要>'`（共享 tab 保留整体任务名）。**Mac 远控 Windows 时，Windows 侧没有本地 `herdr-app` 窗口，Windows 代理只改 Pi 会话名，不调用 `herdr-app`**（窗口 tab 改名与 `terminal.keep`/`terminal.park` 隐显由 Mac 侧处理）。
-- 不改 space 名，不改 `hc` 终端技术名，不为改名新建窗口、tab 或分屏；不用 `hc label` 代替改名，也不为改名重启代理；改名失败如实记录。
+## 计划与命名
 
-在项目任务目录建立或续用 `TODO.md`。保持 `TODO.md` 为精简活页（建议 ≤ 150 行），历史流水归档到同目录 `logs/events.md`。若本机已配置轻量 `recorder` 代理，可委派其维护 `TODO.md`（它不继承项目上下文，调用时须给出 `TODO.md` 绝对路径与确切事实）；未配置时由主代理直接维护。
+- 先读 `hc --skill`，参数用 `--help` 核对；涉及窗口时读 `herdr-app --skill`，命令清单用 `herdr-app commands`。先用 `$HC_TERMINAL_ID` 和 `hc get` 核实主代理完整地址。
+- `hc` 与 `herdr-app` 已装在本机（`hc 0.1.23`、`herdr-app 0.1.21`，均在 `%LOCALAPPDATA%\Programs\` 下）。安装不等于可用：先用 `herdr-app status` 与 `herdr-app ls` 确认有运行中的窗口。失败时只走 `hc`，不启动、重启或假设 GUI 可用，也不声称已改名或已接管。
+- 主代理会话名用“emoji + 任务概要”。用会话改名工具，无法使用时请用户改名；不向自身终端发送 `/name`。仅在目标窗口所在机器核实 tab ID 后，才可重命名专属 tab。共享 tab 保留整体名称；不为改名新建窗口或重启代理。peer 与主代理同一规则：peer 显示名只在启动时由 `pi --name` 给定，peer 不改 tab 名或窗口名；tab 名只由主代理在专属 tab 上改。
+- 窗口操作只改显示层：`herdr-app do tab.rename --id <tabID> --name "<名称>"`；需不抢焦点新建 tab 时加 `tab.new --focus false`；需人工查看或处理 `blocked` 时用 `terminal.keep --terminal <完整地址> --place right|down|tab` 拉出同屏，处理完用 `terminal.park --terminal <完整地址>` 退回后台。参数以 `--help` 为准，地址用 `hc get` 核实，不按焦点猜测。
+- 在项目任务目录建立或续用 `TODO.md`。记录目标、写入范围、验收标准、阶段时限、依赖、任务、完整终端地址、模型、思考强度、产物和下一步。无用户时限时不自行设定到期停止。历史可移至 `logs/events.md`。
+- `TODO.md` 同时只有一名写手。可委派已配置的 recorder；须提供绝对路径与确切事实。主代理交出写入权后，待写手停止才收回。
 
-先写目标、写入范围、验收标准与阶段时限（无用户时限时，不自加“到期即停止目标”规则），再列任务依赖、可并行部分与各自写入范围。工作 brief 与子任务报告可分开存放，不算第二份进度文件。
+## 派发
 
-```markdown
-# 任务目标
-范围：
-验收标准：
-阶段时限：
-主代理终端：
-主代理显示名：
-主代理 tab ID / 名称（如有）：
+1. 先查 `hc templates`；无合适模板时启动交互式 Pi。按可并行且互不干扰的任务数派发。同一目录只设一名写手。编辑或 clone 仓库前检查路径、origin 和 dirty 状态。
+2. 先写好 `brief.md` 与报告目录。写明输入、允许写入的路径、具体任务、验收方法、止损条件、报告路径和回报通道。权限阻塞、依赖缺失或启动失败时保存报告并停止。
+3. 子进程用 `hc run --bg`。首任务放在启动参数中；禁止 `pi -p`、`--print`。Pi 必须加 `--auto-approve`，其后紧跟另一个选项；该开关只自动批准本会话的 `ask`，不覆盖 `deny`。禁止行为写入任务书或权限规则。
+4. 每个子进程必须显式 `--cwd <绝对路径>`，不依赖当前目录或父 shell 位置。父地址用已核实的完整地址；子代理只回报给父地址，不用自身 `$HC_TERMINAL_ID`。
+5. 默认不加 `--keep` 或 `--outlive-parent`；仅用户明确要求时使用（`hc 0.1.23` 下 `--keep` 支持 Pi 的 OSC 7577 崩溃/重启后自动拉起；Windows 需非提权 core、用户目录下私有状态目录与 PowerShell）。模板启动核查 `first_message.sent`；直接启动时核查首任务、状态、实际模型与思考强度，记入 TODO。不要把缺失字段当作已送达。
 
-## TODO
-- [ ] 任务｜执行代理完整地址 / 会话显示名 / 终端技术名｜实际模型 / 思考强度｜报告与回执路径｜状态或阻塞
-
-## 交接
-下一步：
+```powershell
+$taskDir = "C:/path/project/tmp/_session/task/nga"
+$parent = $env:HC_TERMINAL_ID
+if (-not $parent) { throw "缺少父终端地址" }
+hc run --bg --name forum-nga --cwd $taskDir `
+  pi --auto-approve --name "🔎 NGA 调研" --provider magpie --model group/deepseek-flash --thinking low `
+  "@$taskDir/brief.md" "执行任务书；先写报告，再向 $parent 汇报；不派发子代理。"
 ```
 
-## 3. 派发执行
+`hc --name` 是 1–32 位 ASCII slug；Pi 显示名用“emoji + 任务概要”。路径用 `C:/…` 正斜杠形式，含空格时整体加引号。命令在 PowerShell 中跑，不要用 bash 语法或 `&&`。
 
-先读 `hc --skill`（有本机窗口时再读 `herdr-app --skill`）；具体参数用 `--help` 现取，不假设旧语法。
+### 工具入口 `herdr_loop`（仅在已注册时）
 
-- 先查 `hc templates`；无合适模板时直接启动交互式 `pi`。
-- 子进程必须加 `--bg`，禁止 `pi -p`、`--print` 等一次性模式，保证可观察、可接管、可复用。
-- 启动 Pi 子进程必加 `--auto-approve`（覆盖本会话及子代理 `ask` 审批，链内 `deny` 仍生效，仅本次有效）。**`--auto-approve` 后必须紧跟另一个选项**（如 `--name`），否则 Pi 会把后续非短横线参数当作其值并吞掉提示词或 `@brief.md`。禁止行为须写入任务书或权限规则，不能靠去掉该标志替代范围限制。
-- 不默认加 `--keep` 或 `--outlive-parent`，仅用户明确要求时使用（`hc 0.1.23` 下 `--keep` 支持 Pi 的 OSC 7577 崩溃/重启后自动拉起；Windows 需非提权 core、用户目录下私有状态目录与 PowerShell）。
-- 任务书、返工书和目标报告父目录先落盘确认存在，再在 `hc run` 或 `hc send` 中引用。首任务随启动参数直传，不在启动中补发。
-- `hc --name` 仅限 1~32 位 `a-z0-9-_`（ASCII slug）；`pi --name` 用 `emoji + 子任务概要`（例如 `hc --name bkb-nga` 配 `pi --name '🔎 NGA BKB调研'`）。
-- **四栏执行单**（写入 `brief.md`）：1. **范围与边界**（只读路径、唯一可写目录）；2. **确切动作**（具体命令、脚本或修改点）；3. **机器验收**（1 条验证命令及期望）；4. **止损红线**（遇权限/弹窗、缺依赖或连续报错 2 次立即停止，写报告以 `受阻` 回报）。
-- **慢命令解耦**：构建、测试、CI 等非代理耗时命令用 `hc run --bg --rm --no-notify --name <slug> "<cmd>"`，避免阻塞主代理自身 shell 工具导致收不到子代理回报。
+- 主会话没有 `read`、`bash` 且 `herdr_loop` 已注册时，用该工具代替手拼命令。未注册时用上面的原生 `hc`、`herdr-app` 流程。本机已随 dotfiles 部署 `pi-orchestrator` 与 `pi-orchestrator-herdr`（`~/.pi/agent/extensions/` 目录链接）；注册与否以会话内实况为准。
+- 固定动作 `context`、`status`、`dispatch`、`followup`、`rename`。参数只有 `action`、`role`、`task`、`taskId`、`attemptId`、`thinking`、`model`、`taskDir`、`terminal`、`text`、`name`；没有命令、argv 或任意路径字段。
+- `dispatch` 固定 argv：`hc run --bg --json --keep --name <slug> --cwd <taskDir> --parent <地址> -- node peer-launch.mjs pi-launcher.js --auto-approve …`。不传 `--no-notify`：peer 退出或 `blocked` 提示是本轮回报通道的一部分。
+- `rename` 只改已核验的当前 tab 与本 Pi 会话名；共享 tab 只改 Pi 名；技术 ID 与终端不重建。
+- `taskDir` 是任意真实存在、可读可进入的绝对目录（含仓库外与带空格路径），不设项目白名单根；报告与回执跟着 `taskDir` 落盘，不绑定某个项目。
+- 坐标不一致、非本次登记 peer、创建结果未知：按返回的 `instruction` 处理，不绕过、不重派。
+- 与 `rex_loop` 完全独立，不共用脚本、技能或登记表，也不互换参数。本机不装 Rex。
 
-```bash
-# 先落盘 brief.md（含四栏执行单与报告/回执绝对路径），再派发：
-task_dir="C:/path/project/tmp/_session/task/nga"
-parent_terminal="$HC_TERMINAL_ID"
-[ -n "$parent_terminal" ] || { echo "缺少父终端地址"; exit 1; }
-hc run --bg --name forum-nga --cwd "$task_dir" \
-  pi --auto-approve --name "🔎 NGA 调研" --provider magpie --model group/deepseek-flash --thinking low \
-  "@$task_dir/brief.md" "执行任务书；先写报告与回执文件，再向 $parent_terminal 主动回报；禁止再派发子代理。"
-```
+## 回报与等待
 
-- 模板启动核查 `first_message.sent`；直接启动 `pi` 可能无该字段，须用 `hc get` 与 `hc read` 核对首任务已送达、working/turn 状态及实际模型和思考强度，再记入 `TODO.md`。
-- 同一目录同时只设一个写手；并行调研分目录（如 `nga/` 与 `chh/` 各写自己的 `result.md`），主会话写正式产物。clone 或编辑新仓库前先查路径、origin 与 dirty 状态。
+报告文件是持久依据。子代理把结论、证据、验收结果和改动清单写入指定文件。并发或需防漏收时，另原子写入回执 `receipts/<任务编号>-<尝试ID>.json`，包含 `taskId`、`attemptId`、`status`（`reported|blocked|failed`）和 `reportPath`。派发时在 TODO 记录当前尝试与路径；重试用新 ID 和路径。
 
-## 4. 回报驱动、复用与改名
+同机任务落盘后，以 `hc send <主代理地址> "任务编号｜状态｜摘要｜报告绝对路径"` 通知。发送失败时保留文件，在本轮最终回复写明原因；不反复重发。汇报后结束本轮，保持代理存活，不自行接新任务。
 
-### 4.1 主动回报与文件落盘驱动（默认不 wait）
+跨机派发先确认反向通信。`hc machine ls` 列出已配置主机；本机当前未配置主机。没有反向通道时，任务书明确只写文件；主控机在状态通知或同步收尾时用 `hc file read --on <machine> <绝对路径>` 读取。未验证通知可靠时，不承诺自动唤醒或补收。
 
-**默认推进模式为“派发 → 更新 `TODO.md` → 结束本轮等待唤醒”**。严禁把 `hc wait` 当作默认推进循环，严禁循环执行 `hc wait --timeout 60`。
+主代理派发后处理独立工作和用户消息，不持续等待或轮询。支持消息唤醒的交互会话可结束本轮，收到通知后继续。结束本轮不等于退出 Pi；子进程默认随父进程退出。
 
-原理：主代理空闲时，子进程执行 `hc send <主代理地址>` 会直接把 `<hc from="...">` 注入主代理输入框并立即唤醒；若子进程 `blocked`、`error` 或异常退出，`hc` 也会自动注入系统通知唤醒主代理。主代理卡在 `hc wait` 中反而延迟收消息并消耗超时轮次。
+仅当当前步骤依赖结果且需同步收尾时用 `hc wait`：多子进程用 `--children any`，单个依赖指定完整地址，需要全部结果用 `--children all`。单次工具调用最多一次 `hc wait`，超时不超过 60 秒；不循环 `hc wait`，不用 `sleep` 或 `Start-Sleep` 轮询。`reason=message` 后结束工具调用以接收消息。普通 timeout 是检查点，不自动续等。
 
-**子进程双步收尾（先落盘、再推送）：**
+慢构建、测试或 CI 可用 `hc run --bg`。需要检查输出时不加 `--rm`；等待后用 `hc read` 读取，验收后清理。仅不需保留输出时按需加 `--rm --no-notify`。
 
-1. **写文件回报（持久真源，必做）**：将完整结论、证据、验收命令实测输出与变更文件清单写入指定报告文件（UTF-8 Markdown/JSON；正文宜用 3 行结论 + 实测输出 + 变更清单，长日志落 `logs/`）。并发多任务或需防漏收时，另原子写入回执 JSON（`receipts/<任务编号>-<尝试ID>.json`，字段：`taskId`、`attemptId`、`status` 取 `reported|blocked|failed`、`reportPath`），重试使用新 `attemptId`。
-2. **主动推送唤醒（必做）**：确认文件落盘后，执行单条回报命令（使用指令中给定的主代理地址，不用自身 `$HC_TERMINAL_ID`）：
-   ```sh
-   hc send <主代理明确地址> "子代理回报｜<任务编号>｜完成/受阻/失败｜<简短摘要>｜<报告绝对路径>"
-   ```
-3. **推送失败兜底**：若 `hc send` 失败（主代理退出、被弹窗阻塞或超时），**禁止反复重发轰炸或丢弃成果**。保留已落盘的报告与回执，在自身本轮最终回复写明任务编号、状态、报告路径与发送失败原因，随后结束本轮并保持存活。
-4. 正常执行时不逐步报进度；汇报后结束本轮，等待下一条指令，不自行开始下一项任务。
+## 复用与事件处理
 
-**同机 vs 跨机回报边界**：
+复用前检查 TODO、完整地址、Pi 会话、上一轮状态和输入框。一个代理同一时间只执行一个任务。目标改变时改显示名；同任务补充或返工不必改名。`idle` 时可用 `hc send --if idle`；`done` 时确认轮次结束且输入框安全，再用普通 `hc send`。`--if idle` 不匹配 `done`。改名后核实，再更新 TODO 并发任务；无法安全改名时记录原因，可沿用旧名。
 
-- **同机**（Windows 主代理 → Windows 子代理，Mac 仅作界面查看）：主代理传自身 `$HC_TERMINAL_ID`（如 `t40`），子代理直接 `hc send t40 "..."`。
-- **跨机**（由外部主机用 `--on` 派发且远端未配置反向 `hc machine`）：以**文件落盘回报**为准；主控机通过 `hc file read --on <machine>` 拉取报告，必要时用单次 `hc ls` 或 `hc wait` 感知 turn 结束。
+不向 `working`、`blocked`、`error` 或状态不明的代理发改名或新任务。不用 `--force`、键鼠或 `hc keys` 绕过阻塞或用户草稿。`hc send` 返回 `started:false` 时先 `hc read`；只有确认存在未提交输入，才按手册提交，不盲目重发。
 
-**主进程协作与 `hc wait` 严格限定场景：**
+- 收到通知或发现报告：核对任务、当前尝试、状态、路径和产物；旧回执不算当前结果。
+- 轮次结束但无报告：核实状态与输出，代理可接收时只要求补报。
+- `blocked`：读取原因并询问用户。`error`、异常退出或启动失败：保存状态并报告，不自行重启或替换。
+- `timeout` 不是完成。`done` 和子代理自报完成也不是验收通过。
 
-- 派发后主代理先处理不依赖结果的独立工作；无独立工作时直接结束当前轮次，等待 `<hc>` 推送或系统通知唤醒。
-- **仅以下三种情况允许调用 `hc wait`**：
-  1. 非代理慢命令（`hc run --bg --rm --no-notify`），程序不会发 `hc send`，用 `hc wait <name>` 或 `--output <文本>`。
-  2. 异常补收/失联排查：先查磁盘上的报告/回执文件，并用 `hc ls --table` 与 `hc get <子终端>` 核实状态；确认仍在跑且用户明确要求本轮同步拿到结果时，才允许执行单次 `hc wait --children all`（或单个 `<子终端>`）。
-  3. 单向跨机通道需要本轮同步收尾。
-- **`hc wait` 硬规则**：单次工具调用最多 1 个 `hc wait`，严禁循环、管道或 `sleep`；返回 `reason=message` 立刻结束工具调用以接收消息；普通 `timeout`（默认 180s）后先检查磁盘报告/回执与独立工作，不再自动续等，无事则结束本轮等待主动回报。
-- 发送后续任务或返工用 `hc send --if idle <子终端> "任务编号与任务指令"`。若 `hc send` 返回 `started:false`，先 `hc read` 核实，确有未提交输入时按手册提交并核对，不盲目重发；`hc send` 会等待用户草稿（`draft_wait` 默认约 60s），变慢时先检查草稿而不重发；禁用 `--force` 绕过 `blocked`。
+## 验收与结束
 
-### 4.2 复用与改名
+主代理读取报告和实际产物，并运行必要验证。高影响、难恢复、跨组件或有争议的结果，按授权另派独立代理核对；无法执行时记录阻塞。只有工作完成、验证通过、主代理验收且 TODO 记录证据后，才勾选任务。未通过时把缺口交回原代理。
 
-先查 `TODO.md` 中本任务已登记的空闲代理。复用顺序：核对完整地址与会话 → 确认空闲且输入框安全 → 更名 → 核实名称 → 更新 `TODO.md` → 发新任务。
+调研报告按需提供原文短引文、URL、日期、版本及读取范围。搜索片段不等于全文；核查后续是否解决。图文冲突须标明，结论不得超出证据。GB2312 网页可用 Node `TextDecoder('gb18030')`，不静默添加依赖。
 
-- 一个代理同时只跑一个任务。目标改变时改 Pi 显示名为“emoji + 新子任务概要”；同任务补充或返工不必改名。
-- 用 `hc get <子终端>` 与 `hc read <子终端>` 确认目标仍是 Pi、上一轮已结束、输入框无用户草稿且无权限/密码提示后，再执行：
-  `hc send --if idle <子终端> '/name <名称>'`
-- 不向 `working`、`blocked`、`error` 或状态不明的代理发改名；不用 `--force`、不清空用户草稿、不用键鼠或 `hc keys` 强行改名。
-- 发送后核实显示名再派发任务；返回 `started:false` 先 `hc read`，不盲目重发，不单凭 turn 增长判成功。
-- 后台无 tab 时只改 Pi 会话名，不建 tab；有本任务专属 tab（且本机有 `herdr-app`）时才同步 `tab.rename`。
-- `hc` 终端 ID、技术名与父地址不变；`TODO.md` 同步更新显示名，历史报告与任务编号保持原样防迟到回报混淆。无法安全改名时记录原因，旧名不妨碍工作可沿用，不为改名重启代理。
+用户询问状态时简短答复后继续，除非要求停止。仅用户要求或确认的阶段时限到期时暂停，并保存下一步。恢复时读取 TODO、报告和回执，核实终端后复用。主代理退出前暂停并交接；只有用户明确要求才安排子代理继续或使用 `--outlive-parent`。
 
-## 5. 事件处理
-
-按返回事件处理，不把 `wait` 返回或终端 `done` 当作完成。
-
-| 事件 | 主进程动作 |
-|---|---|
-| 收到子进程 `<hc>` 推送回报 | 按任务编号核对 `TODO.md`，读取报告与实际产物，再独立验收 |
-| 发现磁盘已有新报告/回执但未收到推送 | 文件落盘即为有效回报；直接读取报告与产物并按第 6 节验收 |
-| 兜底 `wait` 返回 `timeout` | 只是 check-in；先查磁盘报告/回执与独立工作，无事则结束本轮等待主动回报，不重发不重启 |
-| `reason=message` | 立即结束当前工具调用以接收消息（消息可能在返回后到达） |
-| 轮次结束但无报告也无回执 | 用 `hc get` 与 `hc read` 核对；仍无报告且空闲时，用 `hc send --if idle` 只要求写文件并补报 |
-| `blocked` | 读阻塞原因并询问用户（`--auto-approve` 只覆写 `ask`，其他弹窗仍阻塞；必要时在 Mac `herdr-app` 用 `terminal.keep` 拉出接管），不用 `--force` |
-| `error`、异常退出或启动失败 | 保存状态并报告用户；未确认恢复方案前不重启或替换代理 |
-
-## 6. 证据与分级验收
-
-**分级验收**：低风险、易恢复任务由执行代理自检并在报告写明方法、结果与限制，主代理读报告与产物验收；高影响、难恢复、跨组件或结论有争议的任务，另派独立代理核对产物与验收标准。
-
-**完成判定（四条同时成立）**：1. 实际工作完成且产物路径可读；2. 完成适用等级验证；3. 主代理验收最终报告；4. `TODO.md` 已登记完成与证据。派发成功、子代理自报完成、终端 `done`、`wait` 超时或上下文压缩均不算完成。
-
-**调研类任务证据细则（按需适用）**：
-
-- 报告须含原文短引文、URL、日期、版本或板型、读到范围。
-- 搜索索引片段不是全文；装机展示不是长期稳定性证据；品牌泛评不是目标型号故障；不能由“未搜到故障”推出零故障。
-- 核查原帖后续是否已解决，避免只读前半页误判，报告写明当前结论与依据楼层。
-- 老站 GB2312 用 Node 内置 `fetch` 加 `TextDecoder('gb18030')` 解码；文本与 API 摘要不一致时看原文，不静默引入依赖。
-- 图表、示意图与正文冲突时标明待核实；结论按证据分级，不外推；用户补充新信息视为更新当前任务。
-- 公开原始报告与正式交付分开；主代理抽查高影响结论并纠正。
-
-## 7. 持续推进
-
-循环推进，直至 `TODO.md` 全部验收完成：
-
-1. 读 `TODO.md`，并行派发当前可执行且互不干扰的任务，优先复用空闲代理。
-2. 派发后处理自身独立工作，无事则结束本轮等待主动回报；收到回报或发现磁盘新报告后按第 5 节处理。
-3. 读取实际产物并运行必要验证，验收通过才勾选 `TODO.md` 并记录证据路径。
-4. 未通过时把具体缺口用 `hc send --if idle` 交回原代理；不静默换模型或接管常规执行。
-
-## 8. 暂停与结束
-
-- 用户询问状态时，简短汇报 `TODO.md` 摘要后继续原任务，除非用户明确叫停。
-- 仅在用户要求暂停或用户确认的阶段时限到期时暂停并写好交接；普通 `wait` 超时与自估时限不能结束已授权目标。
-- 恢复时先读 `TODO.md` 与磁盘已有报告/回执，再 `hc ls --table` / `hc get` 核实已登记终端，仍在工作的代理继续复用。
-- 主代理退出前暂停执行并保存下一步；仅用户明确要求时才用 `--outlive-parent` 或安排子代理继续运行。
-- 全部验收后报告产物路径，只 `hc kill` 与 `hc rm` 本次自建且已验收的终端，保留用户既有终端。长期进度靠文档，不承诺 `hc` 跨重启自动续跑危险操作。
+全部验收后报告产物路径。只清理本次创建且已验收的终端，保留用户既有终端。不承诺跨重启自动恢复或继续危险操作。

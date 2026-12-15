@@ -8,7 +8,9 @@ disable-model-invocation: true
 
 仅在用户明确调用时执行，可附任务书或已有 `TODO.md` 路径。
 
-主代理负责设计、拆分、纠偏与验收；长耗时、可复用、需接管或跨主机的执行交给 `hc` 终端中的快速模型。短平快（约 3 分钟内）、只读调研（`scout`）、`TODO.md` 记录（`recorder`）与短文档写作可按需调用 `pi-subagents`（先读 `pi-subagents` skill，不混用等待机制）。
+主代理负责设计、拆分、纠偏与验收；可复用、需现场接管或用户明确要求同屏的执行交给 `hc` 终端中的快速模型。联网、复杂度、时长与多步依赖不触发同屏；短平快、只读调研（`scout`）、`TODO.md` 记录（`recorder`）与短文档写作按需调用 `pi-subagents`（先读 `pi-subagents` skill，不混用等待机制）。
+
+派发 `pi-subagents` 时用 `label` 写 2–4 个中文词的任务名（可按角色：调研/实现/复核），直接、并行、workflow 都传；`label` 只进状态数据的子步骤与 TUI 任务明细行（Herdr 侧边栏展开时也可见），不改子会话名（仍是路由名）、启动回执前缀与常驻栏，也不用文件名当标签。
 
 ## 0. 自动选路（扩展读取的固定段）
 
@@ -33,8 +35,9 @@ disable-model-invocation: true
 
 按 Mac 全局 `AGENTS.md` 同步命名：先用 `herdr-app ls` 核对 `$HC_TERMINAL_ID`、tab ID 与 pane ID，不按焦点猜测。
 
-- 显示名用“emoji + 任务概要”（例如 `🔧 远端构建排错`）：主代理改 Pi 会话名（`rename_current_session` 或请用户 `/name`），专属 tab 执行 `herdr-app do tab.rename --id <tabID> --name "<名称>"`（共享 tab 留主任务名），`hc label <ID> "where=<名称>"`。
-- `hc run --name` 只用合法技术名（1–32 位 `a-z0-9._-`，字母数字开头）；不为改名建 tab 或重启代理。
+- 显示名用“emoji + 任务概要”（例如 `🔧 远端构建排错`），用户指定的名称优先。delegate / strict 主会话用 `herdr_loop` 的 `rename` 同步当前 tab 与本 Pi 会话名；手工会话用 Pi 会话改名（`rename_current_session` 或请用户 `/name`）加 `herdr-app do tab.rename --id <tabID> --name "<名称>"`。
+- 共享 tab 保留主任务名：同 tab 有多个终端时只改 Pi 会话名，不改 tab。peer 与主代理同一规则：peer 的显示名只在启动时由 `pi --name <role>` 给定，peer 不改 tab 名；tab 名只由主代理在专属 tab 上用 `rename` 改。`hc label <ID> "where=<名称>"` 只标位置，不能代替显示名或改名。
+- `hc run --name` 只用合法技术名（1–32 位 `a-z0-9._-`，字母数字开头）；保留已有技术 ID 与 tab ID，不为改名建 tab 或重启代理。
 - **按需同屏隐显（`herdr-app 0.1.21`）**：后台子代理默认不建 GUI tab。需要人工查看或处理 `blocked` 时，用 `herdr-app do terminal.keep --terminal <地址> --place right|down|tab` 拉出同屏；处理完用 `herdr-app do terminal.park --terminal <地址>` 退回后台。需不抢焦点建可见 tab 时用 `tab.new --focus false`。
 
 在项目任务目录建立或续用 `TODO.md` 活页（≤ 150 行），历史流水归档到 `logs/events.md`。优先委派轻量 `recorder`（`magpie/auto/deepseek-flash:low`）维护 `TODO.md`（它不继承上下文，调用时须给 `TODO.md` 绝对路径与确切事实）；未启用时由主代理直接维护。
@@ -73,6 +76,25 @@ hc run --bg --keep --name worker-a --cwd "$task_dir" \
 ```
 
 - 模板启动核查 `first_message.sent`；直启 `pi` 用 `hc get` 与 `hc read` 核对首任务送达、working/turn 状态及实际模型与思考强度。同一目录同时只设一个写手。
+
+### 3.5 工具入口 `herdr_loop`（delegate / strict 主会话）
+
+主会话没有 `read` / `bash` 时用扩展工具 `herdr_loop`，不要手拼命令。它固定 argv、不经 shell：
+
+| 动作 | 固定命令 | 关键返回 |
+| --- | --- | --- |
+| `context` | `herdr-app ls` + `hc get <HC_TERMINAL_ID> --json` | 核验过的 space/tab/pane、本次已登记 peer、规则段状态 |
+| `status` | 自身 `hc get` + 每个已登记 peer 的 `hc get` | peer 状态、报告/回执是否落盘、下一步建议 |
+| `dispatch` | `hc run --bg --json --keep --name <slug> --cwd <taskDir> --parent <地址> -- /usr/bin/env PI_LOOP_ROLE=peer pi --auto-approve --name <显示名> --model <模型> --thinking <档位> -- <任务+回报要求>` | 地址、`report` / `receipt` 路径、已登记列表 |
+| `followup` | `hc send --json --if idle <地址> <文本>` | 是否发出；失败不重发 |
+| `rename` | `herdr-app do tab.rename --id <已核验tabID> --name <名称>` | 改后复查的 tab 名、是否共享 tab、Pi 会话命名结果 |
+
+- 参数只有 `action`、`role`、`task`、`taskId`、`attemptId`、`thinking`、`model`、`taskDir`、`terminal`、`text`、`name`；没有命令、argv 或任意目标字段。
+- `dispatch` 的 `taskDir` 是任意真实存在、可读可进入的绝对目录：可在项目任务目录外（写作库、仓库外目录、临时目录），含空格也原样传给 `--cwd`；报告与回执跟着 `taskDir` 落盘，不绑定 comtools。
+- 坐标不一致、taskDir 不是可用绝对目录、非本次登记的 peer、创建结果未知：一律拒绝并按返回的 `instruction` 处理。
+- 同机可见放置优先用 pi-subagents 原生能力：`subagent({ …, async: true, options: { machine: "local" } })` 在 Herdr pane 内自动开后台 tab，原生 steer/interrupt/stop 与完成通知管理（查证自 pi-subagents 0.90.0 文档与源码；hc/Core 裸终端不支持该放置，未实测）。
+- 本工具与 Rex 的 `rex_loop` 完全独立：不共用脚本、技能或登记表，也不互换参数。
+- `dispatch` 不传 `--no-notify`：peer 的退出/`blocked` 提示会作为输入到达本会话，这是回报通道的一部分。
 
 ## 4. Mac 远控 Windows / 跨主机（`--on <machine>`）
 
