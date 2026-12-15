@@ -40,6 +40,16 @@ for ext_file in "$DOTFILES"/mac/pi/agent/extensions/*.ts; do
   link "$ext_file" "$HOME/.pi/agent/extensions/$(basename "$ext_file")"
 done
 
+# pi-orchestrator：目录式扩展，拆成三个目录，各自单独 link。
+# 只保留这三条，不把上面的 *.ts 循环扩成子目录递归，也不纳管其它目录。
+#   pi-orchestrator         通用门控（档位/工具集/状态），不依赖任何 loop 后端
+#   pi-orchestrator-rex     仅在 Rex 环境注册 rex_loop
+#   pi-orchestrator-herdr   仅在本机 hc 终端注册 herdr_loop
+# 三条必须同时存在：缺后端那条只是少一个接口，缺通用那条则不会收紧工具集。
+for orch_ext in pi-orchestrator pi-orchestrator-rex pi-orchestrator-herdr; do
+  link "$DOTFILES/mac/pi/agent/extensions/$orch_ext" "$HOME/.pi/agent/extensions/$orch_ext"
+done
+
 # ⚠️ omp 已弃用（2026-09-18 确认）：以下两条 ~/.omp 链接保留仅为历史兼容，不再新增/维护
 link "$DOTFILES/mac/omp/agent/APPEND_SYSTEM.md" "$HOME/.omp/agent/APPEND_SYSTEM.md"
 # omp 用户级 extension：循环 link（guard-system-install 等全局拦截扩展）

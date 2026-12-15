@@ -1,8 +1,8 @@
 # Rex 操作细节
 
-`rex-loop` 的按需参考，默认不读。执行坐标核对、同屏派发、复用与控制、通知发送或批量补收时，读对应节。
+`rex-loop` 的按需参考，默认不读。做坐标核对、原生放置、按需分栏、运行控制或权限自查时，读对应节。
 
-规则与流程见 [`rex-main-loop.md`](rex-main-loop.md)。本文件只放动态参数、失败分类和字面格式，不写布局算法，也不承担流程权威。
+规则与流程见 [`SKILL.md`](SKILL.md)。本文件只放动态参数、命令与失败分类。
 
 ## 1. 坐标核对
 
@@ -10,9 +10,13 @@
 bun "<rex-loop技能目录>/scripts/rex-context.mjs"
 ```
 
-- 输出含 session、window、block 完整 ID 与当前 tab 布局。
+同一会话内的主代理用 `rex_loop` 两个只读动作即可，不必手敲 `rex api call`：
+
+- `action=context`：whoami 校验过的 session / window / block 完整 ID、tab 标签、当前 tab 内的 pane 列表。
+- `action=status`：本 pane 的 `app`、`state`、`msg`、`blocked`。子任务实况用 pi-subagents 原生 `subagent({ action: "status", id })`，本工具不再聚合 peer。
+
 - 退出码 4 表示服务器不可达，资源状态未知。脚本失败时停止依赖坐标的操作，按错误诊断。
-- 需要脚本未覆盖的信息时，再查 Rex 原生命令。
+- Rex 0.90 起用 label 引用主机与服务器（`-S <label>`）；命令只写 label，不硬编码 socket 地址或端口。旧版仍接受地址，以本机 `rex send --help` 与实际输出为准。
 
 ## 2. pi-subagents 后台调用
 
@@ -24,166 +28,108 @@ subagent({ agent: "worker", model: "magpie/auto/deepseek-flash:low", cwd: "<任�
 
 - `recorder` 配置了 `inheritProjectContext: false` 与 `inheritGlobalContext: false`；调用时必须在 `task` 中给出 `TODO.md` 绝对路径及本次完整变更事实（ID、路径、状态），不要写“按惯例更新”。
 - `outputMode: "file-only"` 只保留文件引用。失败和保存错误仍保留常规输出。
-- `cwd` 用独立任务目录。子代理不得再派发。
+- `cwd` 用独立任务目录。子代理收到任务后亲自用工具，不得再派发。
+- 默认后台、`async` 缺省即后台，不建 pane。只有用户明确要求同屏或必须现场接管时才用 2.1。
 
-## 3. 同屏派发
+### 2.1 原生 Rex 放置（`machine: "local"`，唯一的同屏路径）
 
-```sh
-bun "<rex-loop技能目录>/scripts/rex-dispatch.mjs" \
-  [--session "<session:…>"] --main "<主代理block完整ID>" \
-  --task-dir "<任务目录绝对路径>" --role "<职责>" \
-  [--task-id "<任务编号>" --report "<报告绝对路径>"] \
-  [--receipt "<回执绝对路径>" --attempt-id "A1"] [--thinking low|high|max] [--verify] \
-  --task "<首任务，含报告与回执绝对路径>" \
-  [--pane "<本任务已登记代理block>" …] \
-  [--worktab "<本任务已登记工作tab>" …] \
-  [--worktab-pane "<tab>=<pane>" …]
+```js
+subagent({ agent: "worker", model: "magpie/auto/deepseek-flash:low", cwd: "<任务目录>", async: true, label: "<2-4 字任务名>", task: "<执行单>", options: { machine: "local" } })
 ```
 
-- 只传动态值：`--session` 可省略（Rex 1.0.1 无 `$REX_SESSION`，省略时自动调 `rex whoami --json` 解析），传主代理 block、任务目录、职责、首任务、本任务登记项。未登记的资源不传；脚本不按标签认领 tab。
-- 比例、pane 顺序、锚点、满额后走工作 tab 还是新建 tab，全由脚本读实况布局计算。正文不复制这些步骤，也不手填锚点。
-- 首任务自动附带 Rex 常用命令与可直接执行的 `rex-report.mjs` 单条命令；传入 `--receipt` 时自动附带 `--attempt-id`、`--receipt` 与 `--wait-safe`，让低思考模型一条命令完成原子写回执、安全等待与提交。**传 `--receipt` 时一并传 `--task-id` 与 `--report`**，否则 `--report` 默认落到 `<task-dir>/report-<task-id>.md`，易与 `reports/Txx-A1.md` 路径不一致。`--no-brief` 可关闭命令注入。
-- 可选 `--verify`（搭配 `--verify-wait-ms`，默认 `2500`）在创建成功后自动等待并抓屏一次，输出 `verified` 预览，省去手动多跑一轮 `rex capture`。
-- Pi 位置参数前固定插 `--`，以 `-` 开头的任务也不会被当旗标。任务以 `@` 开头时脚本拒绝（Pi 会当附件，任务静默丢失）。两者按参数数组传递，不经 shell 拼接。非 pi 程序不加 `--`、不加 `--name`、不附命令块；其任务以 `-` 开头时直接拒绝。
-- 输出含 `mode`、`block_id`、`anchor`、`panes`、`capacity_left`、`next_action`、`focus`、`created[]`。出现修复时另有 `repaired.layout`（`mode`、`moves`、`resizes`、`revision_before`、`revision_after`）或 `repaired.zoom`。
-- 布局偏差自动修复（默认 `--repair=auto`）：用户拖动边界或拖乱 pane 位置后，脚本在创建前把 tab 摆回目标形态。前提全部满足才修：单一 tiled 层、无缩放、实况 pane 集合与登记一致（一个 block 只属于一个 window，集合相等即含“pane 仍在目标 tab”）。每步重读实况；失败或状态不明立即停止，不重试、不重试创建、不关闭任何 pane。`--repair=ratio` 只改比例，遇结构不符拒绝；`--repair=shape` 允许重建结构，也修比例；`--repair=none` 不修，不符即报错。
-- 用户明确指定自定义布局（例如 2x2）时默认尊重：派发加 `--repair=none`，并把布局与参数写入 `TODO.md`，不要每次重商。用户主动给出比例时用 `--ratios` 按用户要求传，不用默认值。
-- 加 `--repair=none` 的 tab 偏离目标形态时，脚本报 `layout-mismatch` 并以退出码 1 停下：不修复、不创建，也不顺位到下一个工作 tab。出路只有三条：请用户改回；或这次临时允许修复；或主 tab 已有 4 pane（其形态不参与判定）时在已登记且形态正确的工作 tab 派发。
-- 目标比例默认 2 pane 50/50；3 pane 50/50+50/50；4 pane 42% / 1/3 / 50%。用 `--ratios 0.42,0.34,0.5` 按层覆盖（从外到内），修复与创建后核对共用同一组值。
-- 目标 tab 处于缩放态时，脚本默认先还原缩放再继续并在 `repaired.zoom` 记录；加 `--no-unzoom` 则直接拒绝。
-- 默认进程参数为 `pi --name "🐙sub｜<职责>" --auto-approve --model magpie/auto/deepseek-flash --thinking low <首任务>`。复杂推理单用 `--thinking high`（或 `--arg --thinking --arg high`）覆盖，`--arg --model …` 覆盖模型。`--auto-approve` 让同屏 peer 会话及其子代理自动通过 ask 级审批，deny 仍拒绝。`requested` 是请求值；实际 provider/model/强度须在启动后核对。
-- `--main-window W` 断言主代理 block 所在 tab。`-- /完整命令/` 可替换默认命令。
+- 必须在调用时显式写 `async: true`（原生 async）与 `options.machine: "local"`；两者缺一就不是原生可见放置。
+- 它开一个后台 Rex tab（上游默认标签 `subagent-<run id 尾 8 位>`），tab 内是独立 Pi。父进程用上游同一座桥做 `steer` / `followup` / `interrupt` / `stop`，子代理可 `contact_supervisor` 与本主代理通信。
+- **自动命名**：放置成功后，`pi-orchestrator-rex` 的 `tool_result` 钩子把 tab 与同一 pane 的标签改成 `🐙sub <label>`（用户在 `subagent` 调用里给的 `label` 优先）；没有 `label` 时退回 `🐙sub <agent> <run 尾 4 位>`。只用结构化 launch 数据与放置日志，不读 task 正文。
+- 两侧**各自**判定，互不牽连：tab 只在“仍是上游默认名 `subagent-<run 尾 8 位>`，且实况窗口就是放置时的 tab”时改；pane 只在“仍是原生初始标签 `shell`（或 flavor 尾段 / 上游 tab 同名）”时改。手改其中一侧就保留那一侧，另一侧仍命名；两侧都手改或标签不认识就不改（`manual-rename`）。
+- **共享主 tab 永不改名**：如果先调了 `layout`，子块已经在主 tab 里，就只命名子 pane 的 block 标签，tab 标签一律不动；子块被移到其它 tab 时也只改 pane。
+- 子 Pi 会话名（`/name`）不自动设置：Pi 没有跨进程设置子会话名的接口，唯一手段是向运行中的 pane 注入键入，属操控窗格，明确不做。
+- 回报走原生：完成通知与 `subagent({ action: "status", id })`。不再写回执文件、不再 `rex send` 通知，也不再登记 peer。
+- 前置（任一不满足就不用原生放置，也不用任何自建派发脚本，直接报告原因）：
 
-失败处理：
+1. 本 Pi 跑在 Rex tab 内且 `REX_SESSION` 可用。Rex 1.0.2 只给 `REX_BLOCK` + `REX_SERVER`；`pi-orchestrator-rex` 入口用只读 `rex block inspect "$REX_BLOCK" --json` 核实 session 后补到本进程，失败时 stderr 有一行 `[pi-orchestrator-rex] 未补 REX_SESSION（<code>）：…`，此时不启用。`PI_ORCHESTRATOR_REX_SESSION_SHIM=off` 可关掉补齐。
+2. 上游核验通过：pi-subagents 自己跑 `rex session inspect <session> --json`，会话不存在 / 不可达 / 身份不符都在建窗前失败。
+3. `cwd` 是本机真实目录。原生放置不支持 worktree、本地扩展路径、进程环境、嵌套派发、权限规则、`toolBudget`、`outputSchema`；`cwd` 必须是已存在目录，且子会话只加载它自己的配置。
+4. **短查询显式传 `output: false`**：`scout` 等内置 agent 自带 `output: context.md`，会给子会话下自动写文件的指令，写到 `cwd` 之外时就会引发 `external_directory` 的 ask。默认写法：
 
-| 退出码 | code | 动作 |
-|---|---|---|
-| 0 | `ok` | 已创建并核对，登记坐标 |
-| 1 | `usage`、`precheck`、`layout-mismatch`、`layout-repair-refused`、`layout-repair-incomplete`、`unregistered-pane`、`registered-pane-missing`、`label-conflict`、`duplicate-registration`、`cli-missing`、`timeout`、`rex-error`、`protocol-error`、`unknown-error` | 未创建。报 code 与实际布局，不重试。`layout-repair-refused` 表示前提不满足，未改动布局；`layout-repair-incomplete` 表示修复已发出但未达成，核对实况后再决定 |
-| 3 | `resource-not-found` | 目标 block 或 window 不存在；记状态未知，不猜 |
-| 4 | `server-unreachable` | 保留资源记录，报告状态未知 |
-| 5 | `status-unknown` | 创建已发出、结果不明。保留已知 ID，按坐标核对实况，禁止重试与自动清理 |
-| 6 | `needs-input` | 预留、未启用。出现时停下问用户 |
+```js
+subagent({ agent: "scout", task: "<只读查询>", async: true, output: false, options: { machine: "local" } })
+```
 
-部署状态：脚本已随技能部署在 `scripts/`，与 `rex-layout.mjs`、`rex-worktab.mjs`、`rex-repair.mjs` 同目录；它导入这三个文件，不另建 `lib/` 副本。回报脚本 `rex-report.mjs` 也在同目录，独立运行。缺件或 `--help` 失败时停止同屏派发并报告缺件，不改用其它分割方式，也不手工推算比例与锚点。
+   确需落盘时再显式给 `output`（例如 `output: "<任务目录>/context.md"`），把写限制在任务目录内；不要让内置默认值替你选路径。
 
-## 4. 复用与运行控制
+   注意：这只是取消自动写指令、减少不必要的 ask，**不是自动批准**，也不改变 `deny`、不改变审批归属。B3 的首个真实 ask 正是 `scout` 默认 `output=context.md` 导致的，不要把它当成“已自动批准”。
 
-### 4.1 后台 run 操作
+只读核实（可随时跑，不建 tab）：
+
+```sh
+rex --autostart=false block inspect "$REX_BLOCK" --json   # 看 session_id / block.block_id / block.window_id
+```
+
+放置归属证据：上游在 pane 创建成功后写一次
+`~/.pi/agent/pi-subagents/herdr-run-journal/<run id>.json`（`state: "ready"`，含 `tabId`、`paneId`、`nativeSessionId`、`session`）。它与 `rex session inspect` 一一对应，是 `layout` 唯一的定位来源；日志缺失或状态不是 `ready` 一律视为未登记。
+
+## 3. 按需分栏（`layout`，仅显式同屏）
+
+```js
+rex_loop({ action: "layout", run: "<本次原生放置返回的 run id>", side: "right", ratio: 30 })
+```
+
+- 只在用户明确要求“并排看”时调用一次；默认不调整布局，原生 tab 就留在自己的 tab 里。
+- 调用方只给 run id、方向（`right`/`left`，默认 `right`）与比例（1–99，默认 50）。block、window、label 全部从放置日志读，不接受调用方指定，也不猜最新 tab。
+- **run id 的两种写法都精确解析**：工具可见的父 runId（`subagent` 返回的 `runId`/`asyncId`），或完整日志名。放置日志名是父 runId 截 48 + `_` + 16 hex（上游 `safeRunId`）；同一父 runId 命中多份日志时报 `ambiguous-run` 并拒绝，不做选择。
+- **必须绑定当前父 Pi session**：`ctx.sessionManager.getBranch()` 里存在结构化的 `subagent` / `subagent_launch` 工具结果，其 `details`（含 `results[]`）带这个 run id。只看结构化字段，不读消息正文；读不到 sessionManager、sessionId 或 branch 一律 `parent-unbound`。日志只证明宿主归属，不能单独证明父会话。
+- 执行固定 argv：`rex move <paneId> <side> <REX_BLOCK> --ratio <n> -s <session> --autostart=false`，无 shell、无自由命令。
+- 拒绝条件（任一成立就停，原生 tab 保持原样）：run 未登记或有多个候选、日志不是 `ready`、**不属于本父会话**（`not-parent-run`）、读不到本会话记录（`parent-unbound`）、跨 Rex session、不是本机放置、pane 就是主 block、该 tab 不止一个 pane、block 已不在实况、子 pane 内不是运行中的 Pi、子 Pi 已退出或停止、双环境冲突、`PI_LOOP_ROLE=peer`。
+- 注：`layout` 与自动命名不冲突。`layout` 把子块并进主 tab 后，自动命名只改子 pane 的 block 标签（`shared-main-tab` 跳过 tab 一侧），主 tab 名不变。
+- 执行后复查：两个 block 必须在同一 Rex session 的同一窗口才报 `ok`；否则 `layout-unverified`，如实回报并保持原样。
+- 失败一律不重试、不手工改布局、不关闭任何 pane，也不回到已摘除的自建派发。
+- 实机结论（本机已实测）：原生放置的 tab 初始落在**同一 Rex session 的另一个窗口**，两侧不在同一窗口是常态，不是失败。`rex move` 能把子 block 移到主窗口右侧 50%，移动后共享主 tab 的名称保留、子 block ID 不变，因此后续跟踪与关闭按 block ID 走，不按 tab 名找。
+- 已知限制：`rex move` 要求两个 block 都“可见”。原生 tab 是后台 tab，若 Rex 判定不可见，`move` 可能失败，此时按 `layout-failed` 处理并保留原生 tab，不重试。
+## 4. 运行控制
 
 ```js
 subagent({ action: "status", id: "<run-id>" })
-subagent({ action: "interrupt", id: "<run-id>" })
-subagent({ action: "stop", id: "<run-id>" })
-subagent({ action: "resume", id: "<run-id>", message: "<补充任务>" })
 subagent({ action: "steer", id: "<run-id>", message: "<补充要求>" })
+subagent({ action: "interrupt", id: "<run-id>" })   // 暂停
+subagent({ action: "stop", id: "<run-id>" })        // 终止
+subagent({ action: "resume", id: "<run-id>", message: "<继续任务>" })
 ```
 
-- `interrupt` 暂停运行中的 run。用 `status` 确认写入和子进程已停止，记录产物与状态后再交接写入权；状态不明时不交接。
-- `stop` 终止 run，之后不能 `resume`。
-- `resume` 复用可恢复的 run，沿用原 agent、model 与工具契约；每次 `resume` 后登记最新返回的 run ID。
-- `steer` 给运行中的 run 补方向，不新建 run。
+- `interrupt` 是**暂停**：run 保留、tab 保留、之后可 `resume`。暂停后先 `status` 确认已停并记录产物，再交接写入权；状态不明不交接。
+- `stop` 是**终止**：不可 `resume`，原生 tab 由上游关闭（实机 B2 已验证窗格消失，主窗无损）。需要继续时新建 run，并在 `TODO.md` 记录新旧 ID 与原因。
+- `steer` 只给运行中的 run 补方向，不新建 run，也不改变 tab 归属。
+- `resume` 沿用原 agent、model 与工具契约；每次 `resume` 后记最新返回的 run ID。
+- 复用空闲原生 tab：先 `status` 看状态，空闲才 `steer`/`resume`；不向 busy、blocked、stopped 的 run 发文字，不重复发送，只改自己的 Pi session 名。
 
-### 4.2 复用空闲 Rex peer pane
+## 5. 权限（子代理自动批准）
 
-1. 抓屏核对目标仍是原 Pi 会话、处于空闲状态、输入框无草稿且无权限提示（任一不满足不发送）：
+本机 pi-permission-system 52.0.0 的 `auto-approve` 是**唯一**受支持的自动批准机制，且只存在于会话内存，从不写入文件：
 
-```sh
-rex capture -s "<session:…>" -b "<peer_block>" --trim
-```
-
-2. 职责改变时先改名（`enter` 不可省）：
-
-```sh
-rex send -s "<session:…>" -b "<peer_block>" '/name 🐙sub｜<新职责>'
-rex send-key -s "<session:…>" -b "<peer_block>" enter
-```
-
-3. 发送新任务（含四栏执行单及新的 `--task-id`/`--attempt-id`/`--report`/`--receipt` 回报命令；`enter` 不可省）：
-
-```sh
-rex send -s "<session:…>" -b "<peer_block>" "<任务指令>"
-rex send-key -s "<session:…>" -b "<peer_block>" enter
-```
-
-## 5. 回报通知命令
-
-只用于 Rex 同屏 peer。四项内容与字面格式见 [`rex-main-loop.md` 第 4 节](rex-main-loop.md)。
-
-派发脚本已把下面这一条命令写进首任务。子代理照抄，只需换摘要与状态：
-
-```sh
-bun "<技能目录>/scripts/rex-report.mjs" --session "session:…" --block "block:…" \
-  --task-id "<任务编号>" --status 完成|受阻|失败 \
-  --summary "<一句摘要>" --report "<报告绝对路径>" \
-  [--receipt "<回执绝对路径>" --attempt-id "A1" --wait-safe]
-```
-
-- 脚本支持 `--receipt` 在发送前原子写回执 JSON（符合 `receipt-protocol.mjs`），支持 `--wait-safe` 在发送前自动 `rex capture` 核对无权限弹窗与输入草稿、遇阻塞时按 `--wait-interval-ms`（默认 60000）只读等待至 `--wait-timeout-ms`（默认 600000）。
-- `--status` 亦兼容 `reported|blocked|failed`；`--report` 路径上限 300 字符，超长直接拒绝不截断。
-- 脚本先 `rex send`，成功后才执行 `rex send-key … enter`。分开手写两条命令时，漏掉 `enter` 会把文字留在输入框。
-- 状态按本次实际结果填：完成 / 受阻 / 失败。报文为单个参数，不经 shell 拼接；全角竖线是分隔符，摘要和任务编号里不能出现。
-- 机械核查：block 在该会话中，且目标 pane 有 `app:"pi"` 程序状态。未传 `--wait-safe` 时，输入框是否为空、是否有权限提示仍需自己 `rex capture`。
-- `--dry-run` 只打印两条命令。`--force` 只跳过 Pi 状态核查；block 仍必须在会话中。
-- 退出码：0 已发送并已按 enter；1 参数错误、回执写入失败或核查未过（未发送）；2 send 失败（未按 enter）；3 enter 未确认（文本已送出）；4 `--wait-safe` 等待超时（未发送，回执已保留）。
-- 2 与 3 都是状态未知：先 `rex capture` 核对。文本还在输入框就只补一次 enter；文本已提交就不要重发。脚本不自动重试。
-- 脚本缺失时才手发：`rex send -s … -b … '<四项报文>'` 后单独 `rex send-key -s … -b … enter`。`enter` 不可省。
-
-## 6. 回执批量核对（按需入口）
-
-脚本已随技能部署在 `scripts/`：`receipt-check.mjs`、`receipt-protocol.mjs`。对照测试用同目录现有 `wait-report.mjs`，不另存副本；缺件时按 [`references/rex-reports.md`](references/rex-reports.md) 的等待器补收，不得声称本节工具可用。
-
-自检（两个环境变量必须显式给出，无默认值；fixture 放任务 `tmp/`，不写系统 `/tmp`）：
-
-```sh
-mkdir -p "<任务目录>/tmp/receipt-fixtures"
-cd "<rex-loop技能目录>/scripts"
-RECEIPT_TEST_TMP="<任务目录>/tmp/receipt-fixtures" \
-WAIT_REPORT_MODULE=./wait-report.mjs \
-bun test receipt-check.test.mjs
-```
-
-期望 13 pass / 0 fail。缺任一变量应失败，不应静默通过。
-
-同屏派发自检（同样只用任务 `tmp/`）：
-
-```sh
-cd "<rex-loop技能目录>/scripts"
-mkdir -p "<任务目录>/tmp/dispatch-fixtures"
-DISPATCH_TEST_TMP="<任务目录>/tmp/dispatch-fixtures" bun test rex-dispatch.test.mjs rex-probe.test.mjs
-bun rex-dispatch.mjs --help
-```
-
-部署后的用法（`receipt-check.mjs`）：
-```sh
-bun "<rex-loop技能目录>/scripts/receipt-check.mjs" \
-  --expect <任务ID> <尝试ID> <回执绝对路径> [--expect …] \
-  [--wait-ms N] [--report-root <报告根>] [--require-status reported]
-```
-
-- `--wait-ms`：1..60000，只等仍缺失的项。
-- `--report-root`：只给报告范围提示，越界加 `warnings`，不拒绝。
-- `--require-status reported`：把 `blocked`/`failed` 记为未通过（`ok:false`）。
-- 输出一行 JSON：`ok`、`protocolComplete`、`taskCompletion`、`attention`、`summary`、`results[]`。只核对协议与元数据，不读报告正文。
-
-四项语义（必读）：
-
-1. `ok:true` 与退出码 0 只表示协议完整，不代表任务成功，也不代表验收。
-2. `blocked` 与 `failed` 也是 `match` 与退出码 0；必须看 `attention` 与 `status` 并呈现，不得当成完成。
-3. 需要闸门时加 `--require-status reported`，否则 `ok` 不能当通过条件。
-4. `watch-error` 是通道问题，不是缺失；回执与报告的权限问题分属 `permission` 与 `report-unreadable`。
-
-| state | 含义 |
+| 命令 | 作用 |
 |---|---|
-| `match` | 回执有效、ID 匹配、报告存在可读；`blocked`/`failed` 也是 `match` |
-| `missing` | 未等到回执；带 `--wait-ms` 且等待超时才带 `waited:true` |
-| `watch-error` | 监听目录不存在或监听运行失败；不是缺失 |
-| `permission` | 回执读取 EACCES/EPERM；报告的权限问题见 `report-unreadable` |
-| `invalid-json`、`invalid-field`、`invalid-status`、`invalid` | 格式不合规，或不是普通文件 |
-| `too-large` | 达到或超过 64 KiB |
-| `id-mismatch`、`duplicate` | ID 不符，或同路径、同任务加尝试重复 |
-| `report-missing`、`report-unreadable`、`report-not-file` | 报告元数据问题，含报告无权限 |
+| `/permission-system:auto-approve on forwarded` | 只自动批准子代理转发到本会话的 ask（本会话自身的 ask 仍提示） |
+| `/permission-system:auto-approve on agent <名称>` | 只自动批准指定名字的子代理转发来的 ask |
+| `/permission-system:auto-approve off [forwarded\|agent <名称>]` | 关掉对应范围 |
+| `/permission-system:auto-approve status` | 看当前开着哪些范围、由什么开启 |
 
-退出码：0 = 全部 `match`（含 `blocked`/`failed`，协议完整）；1 = 存在待处理或协议问题，或 `--require-status` 未满足；2 = 参数错误。
+- `deny` 仍然硬生效：规则层的 deny 在 ask 之前决定，auto-approve 看不到它；链接层 deny 也先跑。实机证据：`worker` 的 `python3 …` 被 `python?*` 规则直接拒绝。
+- 身份由 pi-permission-system 自己判定（`PI_SUBAGENT_PARENT_SESSION` 等子代理标记），只看它登记的转发 ask。
+- **普通后台子代理**：本主会话的 205 条记录（`decidedBy{kind:"forwarded", scope:"forwarded", setter:"command"}`）就是这种转发被自动批准的实测证据。
+- **原生 Rex placed child（`machine:"local"`）目前没有任何转发批准实测**：B1、B2 全程未触发 ask；B3（run `b967b155-aaa4-4ad8-b4b6-2f49f1f500ca`，native session `01a27488-0dce-77d2-8287-a59a23b8e575`）的 `external_directory` + `bash` 请求是 **user via dialog 手批**，权限日志里没有 forwarded 记录；同次 `external_directory_read` 为 `allow`。因此不得声称 placed child 的审批转发或自动批准已验证，也不得将两者混为一谈，待独立查证。
+- 主会话自身的 ask 不受 `on forwarded` 影响；不要用 `on`（无范围）放开自己，也不要写进任何配置文件。
+- 原生 tab 在 run 结束后的普通交互阶段仍带着子代理标记；这段不该继承临时自动批准，所以**可见 run 结束后**用 `off forwarded` 或 `off agent <名称>` 关掉，或另开一个没有子代理标记的 Rex tab 处理交互。
+- 现有公开服务没有 auto-approve setter，扩展拿不到开关；不要模拟键入、不要改第三方源码、不要伪造子代理身份。
 
-`late:true` 表示回执在本次 `--wait-ms` 等待窗口内迟到到达；按历史证据处理，不当新结果。核对结果不替代报告读取与验收。
+## 6. 脚本与回滚
+
+`scripts/` 现在只留 `rex-context.mjs`（只读坐标，`rex_loop action=context` 用它）：
+
+```sh
+bun "<rex-loop技能目录>/scripts/rex-context.mjs"
+```
+
+已删除（无活跃引用、已备份）：`rex-dispatch.mjs`、`rex-worktab.mjs`、`rex-layout.mjs`、`rex-repair.mjs`、`rex-report.mjs`、`receipt-check.mjs`、`receipt-protocol.mjs`、`wait-report.mjs`、`rex-probe.test.mjs` 及对应测试。派发、跟进、回执、登记、布局全部由 pi-subagents 原生负责，没有可回退的自建路径。
+
+- 停止使用原生放置时，删掉 `machine` 字段回到后台 runner 即可；`PI_ORCHESTRATOR_REX_SESSION_SHIM=off` 只关 `REX_SESSION` 补齐。
+- 上游 #3409（Rex 终端自带 `REX_SESSION`）发布后，按 `pi-orchestrator-rex/session-env.ts` 末尾条件删除该兼容层。
+- 精简前的完整备份：`/private/tmp/rex-name-C1-backup/pre-C1-*.tgz`（含 `pi-orchestrator-rex/`、`rex-loop/`、`tests/pi-orchestrator-rex/`）与 `/private/tmp/rex-trim-B1-backup/pre-trim-*.tgz`。

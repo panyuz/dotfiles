@@ -11,9 +11,9 @@ description: 在 Rex 环境中手动运行 Antigravity (AGY) 长期任务与多�
 
 ## 1. 环境核实与启动前确认（必做前置环节）
 
-1. **先确认 Rex 环境**。检查环境变量 `$REX_SESSION` 与 `$REX_BLOCK`。读取 `rex` skill（或执行 `rex __internal skill`）获取当前 CLI 官方指南。运行 `rex whoami --json`、`rex block ls -s "$REX_SESSION" --json`、`rex session inspect "$REX_SESSION" --json`，核对主代理所在 `session_id`、`window_id`（tab）和 `block_id`（pane）的完整 ID。若当前不在 Rex 环境或 Rex 服务不可达，立即停止并报告用户，不得继续启动 loop。
+1. **先确认 Rex 环境**。检查环境变量 `$REX_BLOCK`（Rex 1.0.1 不再注入 `$REX_SESSION`）。读取 `rex` skill（或执行 `rex __internal skill`）获取当前 CLI 官方指南。标准沙盒默认屏蔽 `~/Library/Application Support` 下的 `rex` 二进制与 `server.sock`，未放行沙盒规则时对单条 `rex` 命令申请 `BypassSandbox: true`，不在沙盒内盲目重试。运行 `rex whoami --json`、`rex block ls --json`、`rex session inspect --json`（`rex events` / `rex client ls` / `rex api call` 传 `-s "$REX_BLOCK"`），核对主代理所在完整 `session_id`、`window_id`（tab）和 `block_id`（pane）。若当前不在 Rex 环境或 Rex 服务不可达，立即停止并报告用户，不得继续启动 loop。
 2. **启动前计划与环节确认**。只加载技能而未给目标时，先整理任务，不启动代理。正式派发前，主代理必须明确任务目标、cwd、写入边界、拟选用的派发后端（哪些走 AGY 原生后台、哪些走 Rex 调动 Pi 或 AGY）、并发上限、阶段时限与验证等级。若目标、写入范围或后端选择存在未决项，先向用户确认，获批后再进入派发环节。
-3. **会话与 Tab 命名**。确定“emoji + 任务概要”。把主代理专属 tab 改名为 `<emoji> <任务概要>`（`rex window rename -s "$REX_SESSION" <主代理window_id> "<emoji> <任务概要>"`）；共享 tab 保留整体任务名。请用户或当前环境执行 `/rename <中文名>` 命名当前 AGY 会话。Rex session 名称保持不变，除非用户要求。
+3. **会话与 Tab 命名**。确定“emoji + 任务概要”。覆盖 `rex __internal skill` 的 `Name the session` 规则，禁止自动执行 `rex session rename`；Rex session 名称保持不变，除非用户要求。把主代理专属 tab 改名为 `<emoji> <任务概要>`（`rex window rename -s <session_id> <主代理window_id> "<emoji> <任务概要>"`）；共享 tab 保留整体任务名。请用户或当前环境执行 `/rename <中文名>` 命名当前 AGY 会话。
 4. **建立 `TODO.md`**。由 AGY 主代理按 [Rex 主循环（AGY）](rex-main-loop.md) 第 1 节在项目任务目录直接创建并维护 `TODO.md`（不另派状态记录员子代理）。记下主代理完整 `block_id` 作为 Rex 子代理回报地址。
 
 ## 2. 选择派发后端（AGY 原生后台 + Rex 调动 Pi/AGY）
@@ -39,8 +39,8 @@ description: 在 Rex 环境中手动运行 Antigravity (AGY) 长期任务与多�
 ### 2.2 Rex 新 tab 调动 Pi 或 AGY
 
 ```sh
-rex window new -s "$REX_SESSION" "🐙sub｜<职责>" --focus=false --json -c <任务目录> \
-  -- pi --name "🐙sub｜<职责>" --model magpie/auto/deepseek-flash --thinking high "<首任务>"
+rex window new -s <session_id> "🐙sub｜<职责>" --focus=false --json -c <任务目录> \
+  -- pi --name "🐙sub｜<职责>" --model magpie/auto/deepseek-flash --thinking low "<首任务>"
 ```
 
 - 新 tab 在后台打开，不抢焦点。命令返回 `.window_id` 与 `.block_ids[0]`。
@@ -57,9 +57,9 @@ rex window new -s "$REX_SESSION" "🐙sub｜<职责>" --focus=false --json -c <�
 第一个子代理以主代理 block 为 anchor，向右分割，`--ratio 50`：
 
 ```sh
-rex split -s "$REX_SESSION" -b <主代理block> --split=right --ratio 50 \
+rex split -s <session_id> -b <主代理block> --split=right --ratio 50 \
   --focus=false --label "🐙sub｜<职责>" --json -c <任务目录> \
-  -- pi --name "🐙sub｜<职责>" --model magpie/auto/deepseek-flash --thinking high "<首任务>"
+  -- pi --name "🐙sub｜<职责>" --model magpie/auto/deepseek-flash --thinking low "<首任务>"
 ```
 
 后续分屏以右侧已有子 pane 为 anchor（如 `--split=below`）。记录 anchor block、`window_id`、新 `block_ids[0]` 和 session，并用 `rex block inspect <block> --json` 复核 `window_id`。
@@ -91,13 +91,13 @@ agy --dangerously-skip-permissions -i "<首任务>"
 
 ## 3. AGY 调动与复用 Pi 子代理规范
 
-- **模型与思考强度**：通过 Rex 调动 Pi 时，默认使用 `--model magpie/auto/deepseek-flash`。思考强度按难度取 `--thinking high` 至 `max`。
-- **首任务直传与启动核对**：首任务随启动参数直接提交，不启动空会话再补发。启动后用 `rex capture -s "$REX_SESSION" -b <子代理block> --trim` 核对：会话名称、实际 provider、model、思考强度、cwd 及首任务已送达。模型或强度不可用时报告用户，不静默更换。创建超时后先查 `rex block ls`，避免重复派发。
+- **模型与思考强度**：通过 Rex 调动 Pi 时，默认使用 `--model magpie/auto/deepseek-flash --thinking low`（`deepseek-flash` 仅支持 `low`/`high`/`max`；`off`/`minimal`/`medium` 均为 `null`）。确定性执行单维持 `low`，仅复杂推理/排错才显式升 `--thinking high` 至 `max`。
+- **首任务直传与启动核对**：首任务随启动参数直接提交，不启动空会话再补发。启动后用 `rex capture -s <session_id> -b <子代理block> --trim` 核对：会话名称、实际 provider、model、思考强度、cwd 及首任务已送达。模型或强度不可用时报告用户，不静默更换。创建超时后先查 `rex block ls`，避免重复派发。
 - **复用空闲 Pi 终端与追问**：
   1. 先查本任务 `TODO.md` 中已登记的空闲 Pi pane。
-  2. 运行 `rex capture -s "$REX_SESSION" -b <pi_block> --trim`，确认目标仍是该 Pi 会话、处于空闲等待输入状态、输入框无残留文字且无权限提示。
-  3. 职责改变时先更新会话名：发送 `rex send -s "$REX_SESSION" -b <pi_block> '/name 🐙sub｜<新职责>'` 与 `rex send-key -s "$REX_SESSION" -b <pi_block> enter`。
-  4. 发送新任务指令：`rex send -s "$REX_SESSION" -b <pi_block> "<任务指令>"` 与 `rex send-key -s "$REX_SESSION" -b <pi_block> enter`。
+  2. 运行 `rex capture -s <session_id> -b <pi_block> --trim`，确认目标仍是该 Pi 会话、处于空闲等待输入状态、输入框无残留文字且无权限提示。
+  3. 职责改变时先更新会话名：发送 `rex send -s <session_id> -b <pi_block> '/name 🐙sub｜<新职责>'` 与 `rex send-key -s <session_id> -b <pi_block> enter`。
+  4. 发送新任务指令：`rex send -s <session_id> -b <pi_block> "<任务指令>"` 与 `rex send-key -s <session_id> -b <pi_block> enter`。
   5. 一个 pane 同一时间只跑一个任务。主任务共享 tab 保留整体任务名，代理工作 tab、pane 标签和 Pi 会话名统一以 `🐙sub` 开头。
 
 ## 4. 回报与等待
@@ -109,23 +109,21 @@ agy --dangerously-skip-permissions -i "<首任务>"
 通知通道按后端区分：
 
 - **AGY 原生 `invoke_subagent` / `run_workflow`**：完成时由系统原生通知唤醒主代理，不写 `rex send`。
-- **Rex 同屏或新 tab 子代理（Pi 或 AGY）**：独立终端进程，没有原生通知。完成报告与原子 JSON 回执后，必须主动执行 `rex send` 加 `rex send-key enter` 通知 AGY 主代理 block。
-
-Rex 子代理主动通知（只写四项：任务编号、完成/受阻/失败状态、一句摘要、报告绝对路径）：
+- **Rex 同屏或新 tab 子代理（Pi 或 AGY）**：独立终端进程，没有原生通知。完成极简报告与原子 JSON 回执后，必须主动通知 AGY 主代理 block。回报脚本 `rex-report.mjs` 已随 rex-loop 精简删除，`scripts/` 现只留 `rex-context.mjs`（与 rex-loop 共享）；AGY 侧改用下列两条命令手工回报（只写四项：任务编号、完成/受阻/失败状态、一句摘要、报告绝对路径）：
 
 ```sh
-rex send -s "$REX_SESSION" -b <主代理block> '子代理回报｜<任务编号>｜完成/受阻/失败｜<一句摘要>｜<报告绝对路径>'
-rex send-key -s "$REX_SESSION" -b <主代理block> enter
+rex send -s <session_id> -b <主代理block> '子代理回报｜<任务编号>｜完成/受阻/失败｜<一句摘要>｜<报告绝对路径>'
+rex send-key -s <session_id> -b <主代理block> enter
 ```
 
 发送前核对三项：目标仍是该 AGY 主代理交互会话；输入框没有用户文字；没有权限或问题确认提示。任一项无法确认时不发送，保留回执并记录原因。发送成功只证明终端收到输入，不证明主代理已处理。
 
 主代理 blocked（权限提示、问题对话框、输入框有用户文字）时，Rex 子代理按 [Rex 主循环（AGY）](rex-main-loop.md) 第 4.1 节安全等待，不因暂时不能通知就结束。
 
-主代理侧：正常派发后更新 `TODO.md` 并结束当前轮次，等待原生通知或终端回报输入唤醒。不轮询，不运行 `sleep` 循环，不高频抓屏，不常态使用 `wait-report.mjs`。只有异常补收或恢复时，才通过 `run_command` 运行等待器（单次不超过 60 秒）：
+主代理侧：正常派发后更新 `TODO.md` 并结束当前轮次，等待原生通知或终端回报输入唤醒。不轮询，不运行 `sleep` 循环，不高频抓屏。等待器 `wait-report.mjs` 已随 rex-loop 精简删除；只有异常补收或恢复时才读回执文件（单次核对不超过 60 秒，读不到就按检查点与 `rex capture` 核实原终端）：
 
 ```sh
-bun <本技能目录>/scripts/wait-report.mjs --timeout-ms 30000 <回执绝对路径> [<其他回执绝对路径> ...]
+cat '<回执绝对路径>'   # 回执是 < 64 KiB 普通文件，先看 taskId / attemptId / status / reportPath
 ```
 
 ## 5. 长期任务完成判定、验收与收尾
