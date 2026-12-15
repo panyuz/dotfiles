@@ -80,9 +80,9 @@ When starting or executing any task:
   ```
 
 ### Visual Verification with Screenshots
-Always capture a screenshot to visually verify layout or mod adjustments:
+Always capture a screenshot to visually verify layout or mod adjustments (save into the current task `tmp/` directory, e.g. `tasks/<任务名>/tmp/herdr-view.png`, rather than `/tmp`):
 ```sh
-herdr-app shot /tmp/herdr-view.png
+herdr-app shot <task-tmp-dir>/herdr-view.png
 ```
 This renders the app's last frame at native resolution without desktop permissions.
 
