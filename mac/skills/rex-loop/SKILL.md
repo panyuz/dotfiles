@@ -51,7 +51,7 @@ subagent({ agent: "worker", cwd: "<任务目录>", async: true, label: "<2-4 字
 - 原生子 tab 与 pane 由扩展自动命名 `🐙sub <label>`（无 label 时 `🐙sub <agent> <run 尾 4 位>`）：派发时给 `label` 就是给名字，事后不手改；手改过的一侧保留，共享主 tab 永不改名。子 Pi 会话名不自动设置（无跨进程接口，注入键入属操控窗格，不做）。
 - 一个 pane 同时只跑一个任务，职责变化时发 `/name <新名称>`。`interrupt` 暂停（可 `resume`，tab 保留），`stop` 终止（不可 `resume`，tab 由上游关闭）；正常完成后 tab 与空闲 Pi 保留到人工关闭。每次 `resume` 登记最新 run ID；原资源不可恢复才新派并记原因。
 - 短结果（同一代理、单轮）原生回传摘要 + 证据定位（`文件:行` 或命令输出），不建报告文件。
-- 跨代理、多轮或大结果：写任务目录唯一报告（3 行结论 + 机器验收输出 + 变更清单，长日志落 `logs/`）→ 通知 → 结束本轮，消息只写索引。后端都用 pi-subagents 原生唤醒，不写 `sent:true` 之类字段；主代理非调用方时靠报告文件补收。
+- 跨代理、多轮或大结果：写任务目录唯一报告（3 行结论 + 机器验收输出 + 变更清单，长日志落 `logs/`）→ 通知 → 结束本轮，消息只写索引。后端都用 pi-subagents 原生唤醒，不写 `sent:true` 之类字段；主代理非调用方时靠报告文件补收。跨独立 Pi 主会话留言的边界见 operations §8。
 - 收到回报或复用、收尾前用 `subagent({ action: "status", id })` 看实况，不凭记忆；`rex_loop` `action=status` 只报本 pane。
 
 实况动作：`running` 不催、可 `steer` 补方向；`paused` 可 `resume`，确认已停再交接写入权；`stopped` 不可 `resume`，新建 run 并记原因；`complete` / `failed` 读结果与产物后验收。状态只表进度，不表送达或验收；自报完成必核对产物。阻塞时子代理就地写报告并结束本轮，不向自身 block 发输入；ask 转发主代理，`deny` 一律硬生效，不加 `--force`。

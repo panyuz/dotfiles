@@ -37,9 +37,9 @@ subagent({ agent: "worker", model: "magpie/auto/deepseek-flash:low", cwd: "<任�
 subagent({ agent: "worker", model: "magpie/auto/deepseek-flash:low", cwd: "<任务目录>", async: true, label: "<2-4 字任务名>", task: "<执行单>", options: { machine: "local" } })
 ```
 
-- 必须在调用时显式写 `async: true`（原生 async）与 `options.machine: "local"`；两者缺一就不是原生可见放置。
-- 它开一个后台 Rex tab（上游默认标签 `subagent-<run id 尾 8 位>`），tab 内是独立 Pi。父进程用上游同一座桥做 `steer` / `followup` / `interrupt` / `stop`，子代理可 `contact_supervisor` 与本主代理通信。
-- **自动命名**：放置成功后，`pi-orchestrator-rex` 的 `tool_result` 钩子把 tab 与同一 pane 的标签改成 `🐙sub <label>`（用户在 `subagent` 调用里给的 `label` 优先）；没有 `label` 时退回 `🐙sub <agent> <run 尾 4 位>`。只用结构化 launch 数据与放置日志，不读 task 正文。
+- 必须在调用时显式写 `async: true` 与 `options.machine: "local"`；两者缺一就不是原生可见放置。
+- 它开一个后台 Rex tab（上游默认标签 `subagent-<run id 尾 8 位>`），tab 内是独立 Pi；父进程用上游同一座桥做 `steer` / `followup` / `interrupt` / `stop`，子代理可 `contact_supervisor`。
+- **自动命名**：放置成功后，`pi-orchestrator-rex` 的 `tool_result` 钩子把 tab 与同一 pane 标签改成 `🐙sub <label>`（`label` 优先，无 label 退回 `🐙sub <agent> <run 尾 4 位>`）。只用结构化 launch 数据与放置日志，不读 task 正文。
 - 两侧**各自**判定，互不牽连：tab 只在“仍是上游默认名 `subagent-<run 尾 8 位>`，且实况窗口就是放置时的 tab”时改；pane 只在“仍是原生初始标签 `shell`（或 flavor 尾段 / 上游 tab 同名）”时改。手改其中一侧就保留那一侧，另一侧仍命名；两侧都手改或标签不认识就不改（`manual-rename`）。
 - **共享主 tab 永不改名**：如果先调了 `layout`，子块已经在主 tab 里，就只命名子 pane 的 block 标签，tab 标签一律不动；子块被移到其它 tab 时也只改 pane。
 - 回报走原生：完成通知与 `subagent({ action: "status", id })`。不再写回执文件、不再 `rex send` 通知，也不再登记 peer。
@@ -147,3 +147,14 @@ bun "<rex-loop技能目录>/scripts/rex-context.mjs"
 - 原生放置的 tab 归属分两层：宿主层看 `~/.pi/agent/pi-subagents/herdr-run-journal/<run id>.json`（绑定 Rex session，不绑定 Pi 会话），父会话层看本会话记录里的结构化 `subagent` 工具结果；两者都成立才可视为“本次自己启动的 tab”。`/reload` 或重开会话后据此对账，不因内存清空而重派，也不在残留 tab 旁再造。仍在工作的代理继续复用；状态未知时先核实。
 - 退出限制：主代理退出前交代仍在跑的 subtask、停止条件与结果位置；未经约定的持续任务安全暂停。子代理不得向自己的 block 发送回报，阻塞时就地写报告后结束本轮。
 - 主代理退出或断连后不自动唤醒；恢复靠重开或读检查点。
+
+## 8. 跨独立 Pi 会话留言边界
+
+受管子代理（后台或原生放置）的联络一律走 pi-subagents 原生通道，不用本节。要与**不是本任务派发的独立 Pi 主会话**联系时，须同时满足：
+
+- 用户明确给出目标与留言意图；不自行推断、广播或群发。
+- 使用宿主的许可通道；无可用通道时直接告知用户，不另寻路径。
+- 发送前核实目标身份（会话/窗口 ID 或用户确认的标识），并确认目标空闲且输入为空；目标忙或输入非空时不发。
+- 提交只是投递动作，不等于对方收到或处理；回报时区分“已提交”与“已确认送达”。
+
+禁止用终端键入注入等方式绕过许可通道。
