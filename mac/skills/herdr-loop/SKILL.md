@@ -10,6 +10,19 @@ disable-model-invocation: true
 
 主代理负责设计、拆分、纠偏与验收；长耗时、可复用、需接管或跨主机的执行交给 `hc` 终端中的快速模型。短平快（约 3 分钟内）、只读调研（`scout`）、`TODO.md` 记录（`recorder`）与短文档写作可按需调用 `pi-subagents`（先读 `pi-subagents` skill，不混用等待机制）。
 
+## 0. 自动选路（扩展读取的固定段）
+
+`pi-orchestrator` 在 delegate / strict 主会话里读取本段标记，作为 Herdr 侧唯一的选路规则；段缺失、标记重复或超长时扩展不注入，只留 `herdr_loop` 工具自带的说明。
+
+<!-- pi-orchestrator:herdr-routing:begin -->
+- Herdr 终端（`HC_TERMINAL_ID` 有值）里，只有用户明确要求同屏，或必须现场接管（人工处理 `blocked`、必须用远端主机执行）时才走 `herdr_loop`；普通后台工作派 `subagent`，不用 Rex 的 `rex_loop`，也不调用 `rex` 脚本。
+- `herdr_loop` 只有五个固定动作：`context` 核坐标、`status` 看 peer 与报告、`dispatch` 派同机 peer、`followup` 向本次已建 peer 发一条文本、`rename` 改当前已核验 tab 名并同步本 Pi 会话名。
+- 命名与共享 tab 同全局 AGENTS「Herdr-app 内命名」：主任务明确或切换后先 `context` 核 tab，再 `rename` 把当前 tab 与本 Pi 会话同步命名为 emoji + 任务概要（用户指定名优先）；共享 tab 只改本会话名、不改 tab；技术 ID 与终端不重建。
+- 先 `context` 再 `dispatch`；`taskDir` 用任意真实存在、可读可进入的绝对目录，报告与回执写在该目录内，不绑定 comtools。之后记下返回的 `report` / `receipt` 路径，用 `status` 或 peer 主动回报推进，不循环 `hc wait`。
+- peer 只执行与回报，不再派发；`blocked` 要问用户，不加 `--force`。
+- 只跟进本次确认创建的 peer；创建结果未知时先 `context` 对账，不重派。
+<!-- pi-orchestrator:herdr-routing:end -->
+
 ## 1. 授权、模型与思考档位
 
 - 用户明确调用本技能即授权在当前任务范围内派发；授权不扩展到无关任务或子代理再派发。
