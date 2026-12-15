@@ -42,7 +42,6 @@ subagent({ agent: "worker", model: "magpie/auto/deepseek-flash:low", cwd: "<任�
 - **自动命名**：放置成功后，`pi-orchestrator-rex` 的 `tool_result` 钩子把 tab 与同一 pane 的标签改成 `🐙sub <label>`（用户在 `subagent` 调用里给的 `label` 优先）；没有 `label` 时退回 `🐙sub <agent> <run 尾 4 位>`。只用结构化 launch 数据与放置日志，不读 task 正文。
 - 两侧**各自**判定，互不牽连：tab 只在“仍是上游默认名 `subagent-<run 尾 8 位>`，且实况窗口就是放置时的 tab”时改；pane 只在“仍是原生初始标签 `shell`（或 flavor 尾段 / 上游 tab 同名）”时改。手改其中一侧就保留那一侧，另一侧仍命名；两侧都手改或标签不认识就不改（`manual-rename`）。
 - **共享主 tab 永不改名**：如果先调了 `layout`，子块已经在主 tab 里，就只命名子 pane 的 block 标签，tab 标签一律不动；子块被移到其它 tab 时也只改 pane。
-- 子 Pi 会话名（`/name`）不自动设置：Pi 没有跨进程设置子会话名的接口，唯一手段是向运行中的 pane 注入键入，属操控窗格，明确不做。
 - 回报走原生：完成通知与 `subagent({ action: "status", id })`。不再写回执文件、不再 `rex send` 通知，也不再登记 peer。
 - 前置（任一不满足就不用原生放置，也不用任何自建派发脚本，直接报告原因）：
 
@@ -57,7 +56,7 @@ subagent({ agent: "scout", task: "<只读查询>", async: true, output: false, o
 
    确需落盘时再显式给 `output`（例如 `output: "<任务目录>/context.md"`），把写限制在任务目录内；不要让内置默认值替你选路径。
 
-   注意：这只是取消自动写指令、减少不必要的 ask，**不是自动批准**，也不改变 `deny`、不改变审批归属。B3 的首个真实 ask 正是 `scout` 默认 `output=context.md` 导致的，不要把它当成“已自动批准”。
+   注意：这只是取消自动写指令、减少不必要的 ask，**不是自动批准**，也不改变 `deny`、不改变审批归属。
 
 只读核实（可随时跑，不建 tab）：
 
@@ -97,9 +96,10 @@ subagent({ action: "resume", id: "<run-id>", message: "<继续任务>" })
 
 - `interrupt` 是**暂停**：run 保留、tab 保留、之后可 `resume`。暂停后先 `status` 确认已停并记录产物，再交接写入权；状态不明不交接。
 - `stop` 是**终止**：不可 `resume`，原生 tab 由上游关闭（实机 B2 已验证窗格消失，主窗无损）。需要继续时新建 run，并在 `TODO.md` 记录新旧 ID 与原因。
+- 正常完成（`complete`）保留 tab 与空闲 Pi，直到人工关闭；只有 `stop` 或异常终止由上游关闭 tab。
 - `steer` 只给运行中的 run 补方向，不新建 run，也不改变 tab 归属。
 - `resume` 沿用原 agent、model 与工具契约；每次 `resume` 后记最新返回的 run ID。
-- 复用空闲原生 tab：先 `status` 看状态，空闲才 `steer`/`resume`；不向 busy、blocked、stopped 的 run 发文字，不重复发送，只改自己的 Pi session 名。
+- 复用空闲原生 tab：先 `status` 看状态，空闲才 `steer`/`resume`；不向 busy、blocked、stopped 的 run 发文字，不重复发送。
 
 ## 5. 权限（子代理自动批准）
 
@@ -114,8 +114,7 @@ subagent({ action: "resume", id: "<run-id>", message: "<继续任务>" })
 
 - `deny` 仍然硬生效：规则层的 deny 在 ask 之前决定，auto-approve 看不到它；链接层 deny 也先跑。实机证据：`worker` 的 `python3 …` 被 `python?*` 规则直接拒绝。
 - 身份由 pi-permission-system 自己判定（`PI_SUBAGENT_PARENT_SESSION` 等子代理标记），只看它登记的转发 ask。
-- **普通后台子代理**：本主会话的 205 条记录（`decidedBy{kind:"forwarded", scope:"forwarded", setter:"command"}`）就是这种转发被自动批准的实测证据。
-- **原生 Rex placed child（`machine:"local"`）目前没有任何转发批准实测**：B1、B2 全程未触发 ask；B3（run `b967b155-aaa4-4ad8-b4b6-2f49f1f500ca`，native session `01a27488-0dce-77d2-8287-a59a23b8e575`）的 `external_directory` + `bash` 请求是 **user via dialog 手批**，权限日志里没有 forwarded 记录；同次 `external_directory_read` 为 `allow`。因此不得声称 placed child 的审批转发或自动批准已验证，也不得将两者混为一谈，待独立查证。
+- 普通后台子代理的转发 ask 有实测记录（`decidedBy{kind:"forwarded"}`）；原生 placed child（`machine:"local"`）的转发与自动批准**尚无实测**，实际可能落到对话框手批。因此不得声称 placed child 已自动批准，也不承诺自动通过；待独立查证。
 - 主会话自身的 ask 不受 `on forwarded` 影响；不要用 `on`（无范围）放开自己，也不要写进任何配置文件。
 - 原生 tab 在 run 结束后的普通交互阶段仍带着子代理标记；这段不该继承临时自动批准，所以**可见 run 结束后**用 `off forwarded` 或 `off agent <名称>` 关掉，或另开一个没有子代理标记的 Rex tab 处理交互。
 - 现有公开服务没有 auto-approve setter，扩展拿不到开关；不要模拟键入、不要改第三方源码、不要伪造子代理身份。
@@ -131,5 +130,20 @@ bun "<rex-loop技能目录>/scripts/rex-context.mjs"
 已删除（无活跃引用、已备份）：`rex-dispatch.mjs`、`rex-worktab.mjs`、`rex-layout.mjs`、`rex-repair.mjs`、`rex-report.mjs`、`receipt-check.mjs`、`receipt-protocol.mjs`、`wait-report.mjs`、`rex-probe.test.mjs` 及对应测试。派发、跟进、回执、登记、布局全部由 pi-subagents 原生负责，没有可回退的自建路径。
 
 - 停止使用原生放置时，删掉 `machine` 字段回到后台 runner 即可；`PI_ORCHESTRATOR_REX_SESSION_SHIM=off` 只关 `REX_SESSION` 补齐。
-- 上游 #3409（Rex 终端自带 `REX_SESSION`）发布后，按 `pi-orchestrator-rex/session-env.ts` 末尾条件删除该兼容层。
-- 精简前的完整备份：`/private/tmp/rex-name-C1-backup/pre-C1-*.tgz`（含 `pi-orchestrator-rex/`、`rex-loop/`、`tests/pi-orchestrator-rex/`）与 `/private/tmp/rex-trim-B1-backup/pre-trim-*.tgz`。
+- `REX_SESSION` 补齐是临时兼容层：上游 #3409（Rex 终端自带 `REX_SESSION`）发布后，按 `pi-orchestrator-rex/session-env.ts` 末尾条件删除。
+
+## 7. 暂停、失败、恢复与退出
+
+| 触发条件 | 主代理动作 |
+|---|---|
+| 用户叫停或改变范围 | 暂停受影响任务，保存状态后再按新范围安排 |
+| 权限阻塞、启动失败或工具错误 | 停止受影响分支，记录错误、已有产物与资源状态并报告；未写入时如实说明 |
+| 到期、预算耗尽或无下一步 | 保存检查点，说明未完成项，暂停循环 |
+| 仅普通等待超时 | 核对状态和本阶段边界，不据此重启代理 |
+| 上下文压缩、切换会话或接管 | 保存检查点，恢复时核对实际环境再继续 |
+
+- 重试前须明确原因、权限依据与重复执行风险；新尝试用新报告路径，旧尝试的迟到回报不覆盖当前结果。
+- 恢复：先读任务书与检查点，再核实实际资源与产物。后台与原生放置都先 `subagent({ action: "status", id })`，需坐标再用 `rex_loop` `action=context` 按完整 session 与 block ID 核实。
+- 原生放置的 tab 归属分两层：宿主层看 `~/.pi/agent/pi-subagents/herdr-run-journal/<run id>.json`（绑定 Rex session，不绑定 Pi 会话），父会话层看本会话记录里的结构化 `subagent` 工具结果；两者都成立才可视为“本次自己启动的 tab”。`/reload` 或重开会话后据此对账，不因内存清空而重派，也不在残留 tab 旁再造。仍在工作的代理继续复用；状态未知时先核实。
+- 退出限制：主代理退出前交代仍在跑的 subtask、停止条件与结果位置；未经约定的持续任务安全暂停。子代理不得向自己的 block 发送回报，阻塞时就地写报告后结束本轮。
+- 主代理退出或断连后不自动唤醒；恢复靠重开或读检查点。

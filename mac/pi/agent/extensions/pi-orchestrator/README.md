@@ -171,12 +171,7 @@ pi-subagents 原生接受 `label`（1–80 字符；`src/extension/schemas.js:27
 
 另挂 `tool_result` 钩子（`child-label.ts`）：本会话以 `machine: "local"` 启动原生子任务后，把上游默认的 `subagent-<run 尾 8 位>` tab 与同一 pane 标签改成 `🐙sub <label>`（无 label 时 `🐙sub <agent> <run 尾 4 位>`）。依据结构化 launch 数据与放置 journal，不读 task 正文；journal 未就绪时做一次 ≤ 20 秒的有界等待，到点放弃且不重试。
 
-tab 与 pane **两侧独立判定与保留**（`child-label.ts:decideTab/decidePane`）：
-
-- tab：仅当实况窗口就是放置时的 tab、且标签仍是上游默认名时改；实况窗口是主窗口（先 `layout` 过）或已换 tab 时不动 tab。
-- pane：仅当 block 标签仍是原生初始值（`shell`、flavor 尾段、上游 tab 同名）时改；证据为本机 3 个 session 共 14 个未改名 terminal.shell block 全为 `shell`，且 `rex run --label` 是唯一能设 block 标签的入口（上游 `window new` 不带）。
-- 只手改了一侧 → 保留那一侧，另一侧仍命名；两侧都手改或标签不认识 → `manual-rename`，一个命令不发。
-- 改名后按 block id 复查两侧；被上游覆盖或改名途中被 move 进主 tab → `label-unverified`，不重试，主 tab 标签不变。
+tab 与 pane **两侧独立判定与保留**（`child-label.ts:decideTab/decidePane`）：各侧只在仍是原生初始值（tab 默认名；pane 为上机实测均为 `shell` 的初始标签）且实况匹配时才改，用户手改过的侧不动，主 tab 永不改名；改名后按 block id 复查，被覆盖或中途 move 进主 tab 报 `label-unverified` / `manual-rename`，不重试。具体命名规则不在本文复述，以 [`rex-loop` 操作细节](../../../../skills/rex-loop/operations.md) 第 2.1 节为准。
 
 `session-env.ts`（临时补齐，上游修复后删）：Rex 1.0.2 终端在本机给 `REX_BLOCK` + `REX_SERVER` 却不给 `REX_SESSION`，而 pi-subagents 0.90.0 的 `machine: "local"` 只认 `REX_SESSION`（`src/runs/shared/herdr-machine.js:252`，`async:true` 同路径 `src/runs/background/async-execution.js:877`）。入口在注册前做一次补齐：只在主 Pi（`PI_SUBAGENT_CHILD` / `PI_ORCHESTRATOR_CHILD` / `PI_ASYNC_NATIVE_RUNNER` / `PI_LOOP_ROLE=peer` 全部跳过）、非 Herdr pane（`HERDR_ENV=1` + `HERDR_PANE_ID`）、`REX_BLOCK` 是完整 block ID 且 `REX_SESSION` 为空时，跑一次只读 `rex --autostart=false [-S <REX_SERVER>] block inspect <REX_BLOCK> --json`（3s 超时，本机约 40ms），核对返回的 `session_id` / `block_id` / `window_id` 完整且一致后只写 `process.env.REX_SESSION`。不覆盖已有值、不建窗格、不启服务器；失败只写一行 stderr 诊断（`[pi-orchestrator-rex] 未补 REX_SESSION（<code>）：…`），不带 argv 与 block ID。幂等：成功后再进（含 `/reload`）因 `REX_SESSION` 已存在而跳过。回滚开关 `PI_ORCHESTRATOR_REX_SESSION_SHIM=off`，不必改代码。
 
@@ -253,6 +248,6 @@ node --test mac/pi/tests/pi-subagents/agent-config.mjs
 - 时序与 sessionId 的核对结论：权限扩展在 `session_start`（`PermissionServiceLifecycle.activate`）与首个 `before_agent_start`（`announceReady`）各广播一次，`sessionId` 用 `ctx.sessionManager.getSessionId()` 读（`src/session/session-identity.ts`），与本扩展读的是同一个函数，所以键能对上；本扩展在工厂期订阅总线，早于任何 `session_start`，两个广播点都覆盖。`sessionId: null` 表示该节点没发布带键的服务，按未验证处理，不当已加载。
 - 父/子证据分开：本扩展只认“与本次会话 id 相同的广播”。同一进程里前台子会话（若真加载了环境扩展）广播的 sessionId 不同，不构成父会话证据。
 - Rex / Herdr peer 的保护来自其固定 argv 启动完整 `pi`，属于按源码核对；本扩展不在 peer 内再验证一次权限扩展是否成功绑定，peer 进程只拿执行侧规则、不装门控。
-- `machine: "local"` 的原生 Rex 放置不继承父会话的权限规则、工具预算、`outputSchema`、本地扩展路径与进程环境（`pi-subagents/docs/agents.md:295-300`），子会话权限按它自己加载的配置判定。因此本机只在**用户明确需要 Rex 内可插话/现场接管**时选用，不做默认切换，也不把“补齐了 env”当成“权限等价”。上线条件：真实 Rex tab 内 `REX_SESSION` 补齐成功、上游 `rex session inspect` 身份核对通过、子会话按自身权限配置拒绝本应拒绝的写入，三条都实测过；任一条不成立就退回 `rex_loop` 同屏 peer 或后台 runner（旧路径保留，不自动回退，也不删除）。
+- `machine: "local"` 的原生 Rex 放置不继承父会话的权限规则、工具预算、`outputSchema`、本地扩展路径与进程环境（`pi-subagents/docs/agents.md:295-300`），子会话权限按它自己加载的配置判定。因此本机只在**用户明确需要 Rex 内可插话/现场接管**时选用，不做默认切换，也不把“补齐了 env”当成“权限等价”。上线条件：真实 Rex tab 内 `REX_SESSION` 补齐成功、上游 `rex session inspect` 身份核对通过、子会话按自身权限配置拒绝本应拒绝的写入，三条都实测过；任一条不成立就退回后台 runner 并报告原因，不自动回退 `layout` 等自建路径（已删除）。
 - 探针直接调用已安装权限扩展的内部策略模块（`src/policy/normalize|synthesize|rule`）。包升级后路径可能变化，探针会导入失败而不是静默通过；它不是公共 API 承诺。
 - 不做命令改写、不复制黑名单，也不提供“已授权的话可以绕过”的运行时开关。
