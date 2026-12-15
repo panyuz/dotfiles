@@ -16,6 +16,7 @@ Herdr 后端扩展：在**本机 hc 终端**内注册唯一工具 `herdr_loop`�
 
 原因：Windows 没有 `/usr/bin/env`；`hc 0.1.23` 的 `run` 没有 `--env`（只有 `exec` 有）；
 `pi.cmd` 依赖 PATH 里的 `node`。因此固定链路是「node → 固定启动器 → Pi 启动器」，全程参数数组，不经 shell。
+（待办：hc 将来为 `run` 提供 `--env` 后，可删掉 peer-launch.mjs 简化为 `--env PI_LOOP_ROLE=peer pi …`。）
 
 ## 固定启动链（dispatch）
 
