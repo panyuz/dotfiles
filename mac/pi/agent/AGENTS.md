@@ -7,10 +7,10 @@
 
 ## 执行与委派（软规则）
 
-- 用户授权在任务范围内主动委派。主代理决策、验收，批量查读和琐碎执行优先交给后台 `pi-subagents`。
-- 子代理不再派发、不调 loop。同一工作区只设一个写手。禁止前台派发和绕过审批。失败或状态不明时停下报告。
-- 仅用户明确要求时同屏。派发、同屏与命名按需查 `bun ~/.pi/agent/skills/rex-loop/scripts/rex-layout.mjs --help`。
-- Rex 主会话任务明确后同步命名，仅改默认名，保留用户命名。
+- 主代理负责沟通、规划、调度、决策和验收。已有上下文能回答就直接答，必要时核验关键证据。
+- 用户授权在任务范围内主动使用 `pi-subagents`。读写、命令、调研和验证默认后台委派。scout 查、worker 写、recorder 记。
+- 独立调查可并行。完成靠通知，不轮询。子代理只执行和回报，不再派发。同一工作区只设一个写手。
+- 禁止前台派发和绕过审批。失败或状态不明时停止受影响分支并报告。参数按需查 `subagent({action:"guide",options:{topic:"tool-reference"}})`。
 
 ## 工具、验证与输出
 
@@ -30,7 +30,11 @@
 
 `bun /Users/panyu/Documents/github/comtools/scripts/unraid-smb/unraid-smb.mjs up <本地路径…> [--to photodoc/<子目录>]`，下载 `down <share>/<路径>`，列目录 `ls`（细节见同目录 `README.md`）。凭据从 KeePassXC `unraid smb` 条目自动读。覆盖保护先比大小/mtime/sha256 再传，并发窗口仍可能覆盖；严格防覆盖时先向用户确认。
 
-## Herdr-app 内命名
+## 终端命名
+
+Rex 主会话任务明确后同步命名，仅改默认名，保留用户命名。
+
+### Herdr-app 内命名
 
 先用 `herdr-app ls` 核对当前 `HC_TERMINAL_ID`、tab ID 与子终端，再同步命名：
 
