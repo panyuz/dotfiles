@@ -1,0 +1,18 @@
+{
+  "metadataLayout": "compact",
+  "showRequestedModel": true,
+  "showResponseModel": true,
+  "showProvider": false,
+  "showApi": false,
+  "showPiThinkingLevel": true,
+  "showInputTokens": false,
+  "showOutputTokens": false,
+  "showReasoningTokens": false,
+  "showCacheReadTokens": false,
+  "showCacheWriteTokens": false,
+  "showTotalTokens": false,
+  "showCallCost": false,
+  "stopReason": "hidden",
+  "showResponseId": false,
+  "showDiagnostics": false
+}

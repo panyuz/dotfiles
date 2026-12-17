@@ -40,6 +40,9 @@ for ext_file in "$DOTFILES"/mac/pi/agent/extensions/*.ts; do
   link "$ext_file" "$HOME/.pi/agent/extensions/$(basename "$ext_file")"
 done
 
+link "$DOTFILES/mac/pi/agent/agents/recorder.md" "$HOME/.pi/agent/agents/recorder.md"
+# Pi 的可写配置按需用 bun mac/pi/restore.mjs 初始化。Magpie 管理自己的扩展。
+
 # 后端 loop 扩展：目录式扩展，各自单独 link（2026-12-16 由 pi-orchestrator-rex/herdr 改名）。
 # 通用门控 pi-orchestrator 已停用（不再 link，源码保留）：子代理前台保护由
 # subagent-launch-guard.ts（*.ts 循环自动 link）+ extensions/subagent/config.json 的

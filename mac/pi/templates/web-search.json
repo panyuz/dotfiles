@@ -1,0 +1,63 @@
+{
+  "tavilyApiKey": "@@tavilyApiKey",
+  "firecrawlApiKey": "@@firecrawlApiKey",
+  "firecrawlBaseUrl": "@@firecrawlBaseUrl",
+  "anysearchApiKey": "@@anysearchApiKey",
+  "exaApiKey": "@@exaApiKey",
+  "crawl4aiBaseUrl": "@@crawl4aiBaseUrl",
+  "crawl4aiApiToken": "@@crawl4aiApiToken",
+  "customSearchProviders": {
+    "doubao": {
+      "url": "https://open.feedcoopapi.com/search_api/web_search",
+      "method": "POST",
+      "apiKey": "@@doubaoKey",
+      "apiKeyHeader": "Authorization",
+      "apiKeyPrefix": "Bearer ",
+      "body": {
+        "Query": "{query}",
+        "SearchType": "web",
+        "Count": "{count}"
+      },
+      "results": "Result.WebResults",
+      "fields": {
+        "title": "Title",
+        "url": "Url",
+        "snippet": "Snippet"
+      }
+    }
+  },
+  "searchRouting": {
+    "providers": [
+      "tavily",
+      "anysearch",
+      "doubao",
+      "exa",
+      "firecrawl"
+    ],
+    "fallbackOn": [
+      "unsupported",
+      "transient",
+      "quota",
+      "network",
+      "invalid-response",
+      "empty",
+      "off-topic"
+    ],
+    "offTopicModel": "typesafe/jev-latest",
+    "timeoutMs": 45000
+  },
+  "fetchRouting": {
+    "providers": [
+      "http",
+      "crawl4ai",
+      "firecrawl",
+      "jina"
+    ],
+    "allowRemoteHostedProviders": true
+  },
+  "workflow": "none",
+  "ssrf": {
+    "allowRanges": "@@allowRanges"
+  },
+  "autoOpenBrowser": false
+}

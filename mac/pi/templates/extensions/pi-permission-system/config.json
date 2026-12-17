@@ -1,0 +1,204 @@
+{
+  "$schema": "https://raw.githubusercontent.com/gotgenes/pi-packages/main/packages/pi-permission-system/schemas/permissions.schema.json",
+  "debugLog": false,
+  "permissionReviewLog": true,
+  "doublePressToConfirm": true,
+  "forwardingTimeoutMs": 600000,
+  "permission": {
+    "*": "allow",
+    "path": {
+      "*": "allow",
+      "*.env": "deny",
+      "*.env.*": "deny",
+      "*.env.example": "allow",
+      "*.pem": "deny",
+      "*.key": "ask",
+      "*pass/apienv/*": "allow"
+    },
+    "bash": {
+      "*": "allow",
+      "rm -rf *": "ask",
+      "rm -?? *": "ask",
+      "rm -? -? *": "ask",
+      "rm -rf / *": {
+        "action": "deny",
+        "reason": "拒绝：`rm -rf /` 及 `rm -rf / <根目录内容>` 会删除整个文件系统。请给出具体子目录；普通目录删除仍按 ask 确认。"
+      },
+      "rm -?? / *": {
+        "action": "deny",
+        "reason": "拒绝：`rm -rf /` 及 `rm -rf / <根目录内容>` 会删除整个文件系统。请给出具体子目录；普通目录删除仍按 ask 确认。"
+      },
+      "rm -? -? / *": {
+        "action": "deny",
+        "reason": "拒绝：`rm -rf /` 及 `rm -rf / <根目录内容>` 会删除整个文件系统。请给出具体子目录；普通目录删除仍按 ask 确认。"
+      },
+      "sudo *": {
+        "action": "deny",
+        "reason": "sudo 提权可绕过一切包级规则（守卫亦拦）"
+      },
+      "python *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用系统 Python。改用 `uv run python <脚本>`；依赖用 `uv add`。"
+      },
+      "python?*": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用系统 Python（含 python2/3、版本号）。改用 `uv run python <脚本>`；依赖用 `uv add`。"
+      },
+      "/usr/bin/python *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用系统 Python。改用 `uv run python <脚本>`。"
+      },
+      "/usr/bin/python?*": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用系统 Python。改用 `uv run python <脚本>`。"
+      },
+      "/usr/local/bin/python *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用系统 Python。改用 `uv run python <脚本>`。"
+      },
+      "/usr/local/bin/python?*": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用系统 Python。改用 `uv run python <脚本>`。"
+      },
+      "/opt/homebrew/bin/python *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用系统 Python。改用 `uv run python <脚本>`。"
+      },
+      "/opt/homebrew/bin/python?*": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用系统 Python。改用 `uv run python <脚本>`。"
+      },
+      "python?-config*": "allow",
+      "python2.?-config*": "allow",
+      "python3.?-config*": "allow",
+      "python3.??-config*": "allow",
+      "pip install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 pip 系统安装。改用 `uv add <包>`。"
+      },
+      "pip2 install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 pip 系统安装。改用 `uv add <包>`。"
+      },
+      "pip3 install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 pip 系统安装。改用 `uv add <包>`。"
+      },
+      "pip2.?* install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 pip 系统安装。改用 `uv add <包>`。"
+      },
+      "pip3.?* install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 pip 系统安装。改用 `uv add <包>`。"
+      },
+      "/usr/bin/pip* install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 pip 系统安装。改用 `uv add <包>`。"
+      },
+      "/usr/local/bin/pip* install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 pip 系统安装。改用 `uv add <包>`。"
+      },
+      "/opt/homebrew/bin/pip* install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 pip 系统安装。改用 `uv add <包>`。"
+      },
+      "brew install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁装系统级软件（brew install）。所需工具先询问用户，由用户手动安装。"
+      },
+      "/usr/local/bin/brew install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁装系统级软件（brew install）。所需工具先询问用户，由用户手动安装。"
+      },
+      "/opt/homebrew/bin/brew install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁装系统级软件（brew install）。所需工具先询问用户，由用户手动安装。"
+      },
+      "npm install -g *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm install * -g": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm i -g *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm i * -g": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm add -g *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm add * -g": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm -g install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm -g i *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm -g add *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm install --global *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm install * --global": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm i --global *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm i * --global": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm add --global *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm add * --global": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm --global install *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm --global i *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      },
+      "npm --global add *": {
+        "action": "deny",
+        "reason": "拒绝：本机禁用 npm 全局安装。项目内用 `bun install` / `bun add`，临时命令用 `npx`。"
+      }
+    },
+    "external_directory": "ask",
+    "external_directory_read": {
+      "*": "allow"
+    }
+  },
+  "piInfrastructureReadPaths": [
+    "~/.pi",
+    "~/.omp",
+    "~/.config",
+    "~/Documents/github",
+    "/tmp"
+  ]
+}

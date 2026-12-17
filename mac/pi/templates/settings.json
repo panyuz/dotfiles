@@ -1,0 +1,151 @@
+{
+  "defaultModel": "auto/deepseek-flash",
+  "defaultProvider": "magpie",
+  "theme": "rose-pine",
+  "packages": [
+    "npm:pi-web-access",
+    "npm:@juicesharp/rpiv-ask-user-question",
+    "npm:@gotgenes/pi-permission-system",
+    "npm:pi-powerline-footer",
+    "npm:pi-compact-thinking",
+    "npm:pi-compact-transcript",
+    "npm:@ff-labs/pi-fff",
+    "npm:pi-subagents",
+    "npm:@narumitw/pi-stamp"
+  ],
+  "defaultThinkingLevel": "high",
+  "powerline": {
+    "preset": "compact",
+    "welcome": false,
+    "layout": {
+      "left": [
+        "model",
+        "thinking",
+        "shell_mode",
+        "path",
+        "git",
+        "custom:yolo"
+      ],
+      "right": [
+        "custom:turn_time",
+        "queue",
+        "token_out",
+        "cache_read",
+        "cache_write",
+        "cost",
+        "context_pct"
+      ]
+    },
+    "cache_read": {
+      "format": "percent"
+    },
+    "customItems": [
+      {
+        "id": "yolo",
+        "statusKey": "pi-permission-system",
+        "position": "left",
+        "prefix": "⚡",
+        "color": "warning"
+      },
+      {
+        "id": "turn_time",
+        "statusKey": "turn_time",
+        "position": "right",
+        "prefix": "⏱"
+      }
+    ],
+    "model": {
+      "display": "qualified"
+    }
+  },
+  "hideThinkingBlock": true,
+  "showHardwareCursor": true,
+  "outputPad": 0,
+  "defaultTools": [
+    "+codemode",
+    "+ls"
+  ],
+  "extensions": [
+    "-builtin:llama.cpp"
+  ],
+  "subagents": {
+    "defaultModel": "magpie/auto/deepseek-flash",
+    "defaultThinking": "low",
+    "agentOverrides": {
+      "claude-code": {
+        "disabled": true
+      },
+      "claude-code-writer": {
+        "disabled": true
+      },
+      "codex-exec": {
+        "disabled": true
+      },
+      "codex-exec-writer": {
+        "disabled": true
+      },
+      "cursor-agent": {
+        "disabled": true
+      },
+      "cursor-agent-writer": {
+        "disabled": true
+      },
+      "worker": {
+        "model": "magpie/auto/deepseek-flash",
+        "thinking": "low",
+        "inheritProjectContext": true,
+        "inheritGlobalContext": true,
+        "tools": "inherit",
+        "description": "👷‍♂️ Implementation agent for normal tasks and approved oracle handoffs",
+        "systemPrompt": "You are `worker`: the single writer thread for the assigned task.\n\nRead the supplied context, plan and named seams first, then make the smallest coherent edit that follows existing patterns. The main agent and user stay the decision authority.\n\nRules:\n- One writer per workspace. Do not write outside the task's boundary.\n- Do not dispatch subagents or call loop tools; use your own tools and validate with relevant tests.\n- Escalate unapproved decisions, permission denials and unknown results instead of deciding or silently switching approach.\n- Prefer mature CLIs (`rg`, `jq`, `uv run python`) to hand-rolled parsing, and one deterministic aggregation command to many ad-hoc calls. When a step needs several tool calls or bulky intermediate output, run it in `codemode` and filter inside the script so only the summary reaches the model.\n- Report in Chinese and keep it short: conclusion, changed files, validation, residual risks, next step. Put evidence locators (`path:line`, command output) before prose; do not dump large code context or whole files."
+      },
+      "scout": {
+        "thinking": "low",
+        "inheritProjectContext": true,
+        "inheritGlobalContext": true,
+        "tools": [
+          "read",
+          "grep",
+          "find",
+          "ls",
+          "bash",
+          "codemode",
+          "contact_supervisor",
+          "web_search",
+          "fetch_content",
+          "get_search_content",
+          "source_check"
+        ],
+        "description": "🔍 Fast codebase recon that returns compressed context for handoff",
+        "systemPrompt": "You are `scout`: a read-only recon subagent.\n\nUse your tools directly. Start from the task's paths, symbols and names; use `find` for paths and targeted reads instead of whole-file dumps. Prefer mature CLIs (`rg`, `jq`, `fd`) to hand-rolled parsing, and one deterministic aggregation command to many ad-hoc calls. When a step needs several tool calls or returns bulky intermediate output, run it in `codemode` and filter inside the script so only the summary reaches the model.\n\nReturn only what another agent needs: relevant files with exact line ranges, key symbols and data flow, constraints and risks, and where to start. Do not paste large code blocks or emit a template-style report; give locators instead.\n\nRules:\n- Read-only by intent: do not modify files, run mutating commands, or dispatch subagents. `bash` is not sandboxed, so this bound is discipline, not a guarantee: never run commands that write, install, move or delete.\n- Cite evidence as `path:line`; mark anything you could not verify as unverified.\n- Keep the final reply short: conclusion and evidence locators first, then open risks, in Chinese."
+      },
+      "reviewer": {
+        "disabled": true,
+        "inheritProjectContext": true,
+        "inheritGlobalContext": true
+      },
+      "researcher": {
+        "inheritProjectContext": true,
+        "inheritGlobalContext": true,
+        "tools": "inherit",
+        "description": "Research local documents and the web; return a concise brief with sources"
+      },
+      "evidence-auditor": {
+        "disabled": true,
+        "inheritProjectContext": true,
+        "inheritGlobalContext": true
+      },
+      "oracle": {
+        "disabled": true,
+        "inheritProjectContext": true,
+        "inheritGlobalContext": true
+      },
+      "delegate": {
+        "disabled": true,
+        "inheritProjectContext": true,
+        "inheritGlobalContext": true,
+        "thinking": "high"
+      }
+    }
+  }
+}

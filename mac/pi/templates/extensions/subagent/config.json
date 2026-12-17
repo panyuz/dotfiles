@@ -1,0 +1,8 @@
+{
+  "fleetView": false,
+  "asyncWidget": true,
+  "asyncWidgetLayout": "adaptive",
+  "asyncWidgetCollapsed": false,
+  "inlineToolDisplay": "summary",
+  "forceTopLevelAsync": true
+}

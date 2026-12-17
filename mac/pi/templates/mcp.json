@@ -1,0 +1,44 @@
+{
+  "mcpServers": {
+    "anysearch": {
+      "type": "http",
+      "url": "https://api.anysearch.com/mcp",
+      "headers": {
+        "Authorization": "@@anysearchAuth"
+      },
+      "exposure": "codemode",
+      "enabled": false
+    },
+    "doubao-search": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "mcp-server-askecho-search-infinity>=0.2.0",
+        "mcp-server-askecho-search-infinity"
+      ],
+      "enabled": true,
+      "env": {
+        "ASK_ECHO_SEARCH_INFINITY_API_KEY": "@@doubaoEnv"
+      },
+      "description": "豆包搜索（火山联网搜索 API · 官方 SearchInfinity MCP）：中文当日源 + 千字级正文摘要，支持 TimeRange / AuthLevel 权威等级 / Industry=finance / NeedContent。工具 web_search。"
+    },
+    "openwebui": {
+      "type": "http",
+      "url": "@@openwebuiUrl",
+      "headers": {
+        "Authorization": "@@openwebuiAuth"
+      },
+      "exposure": "hidden",
+      "toolExposure": {
+        "query_knowledge_files": "codemode",
+        "grep_knowledge_files": "codemode",
+        "search_knowledge_files": "codemode",
+        "view_file": "codemode",
+        "search_knowledge_bases": "codemode",
+        "query_knowledge_bases": "codemode"
+      },
+      "enabled": true,
+      "description": "Open WebUI 0.14.0 built-in MCP server: semantic and grep search over knowledge base files, file reading and knowledge base discovery. Read-only allowlist."
+    }
+  }
+}
