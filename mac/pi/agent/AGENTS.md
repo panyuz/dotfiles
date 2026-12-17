@@ -7,14 +7,10 @@
 
 ## 执行与委派（软规则）
 
-- 用户授权主代理在当前请求范围内主动使用 `pi-subagents`，无需逐次询问。委派不扩大操作权限。
-- 用户明确要求 pi-subagents 分屏时，先 `subagent({agent,task,async:true,options:{machine:"local"}})`，再用本次返回的 run ID 调一次 `rex_loop({action:"layout",run:id})`。失败保留原 tab。调用速查 `bun ~/.pi/agent/skills/rex-loop/scripts/rex-layout.mjs --help`。
-- 主代理负责决策与验收。批量查读、琐碎执行和独立验证优先委派。独立调查可并行，已有上下文能回答时直接答。
-- 顶层派发用 `async: true`。workflow 子步骤默认省略 `async`，在后台执行并等待最终结果。仅需启动回执时才给子步骤传 `async: true`。禁止 `async: false`、其他前台派发和绕过权限审批。
-- 靠完成通知推进，不轮询。权限系统未就绪、派发失败或结果未知时，停止受影响的分支并报告，不盲重派、不静默换模型。
-- 子代理只执行：收到任务后不再派发，也不调 loop；同任务单工作区单写手。
-- 日常委派用后台 `pi-subagents`。只有用户明确要求可见代理或现场接管时才用原生 Rex 放置，明确要求并排时才分栏。独立 Rex 终端由用户操作。后台能力不足时报告，不静默换后端。
-- Rex 主会话任务明确后，核实当前主 tab 仍是默认名时用 `rex_loop` rename 同步命名（emoji + 简短任务概要，用户指定优先）；保留手动命名，子代理不动主 tab。
+- 用户授权在任务范围内主动委派。主代理决策、验收，批量查读和琐碎执行优先交给后台 `pi-subagents`。
+- 子代理不再派发、不调 loop。同一工作区只设一个写手。禁止前台派发和绕过审批。失败或状态不明时停下报告。
+- 仅用户明确要求时同屏。派发、同屏与命名按需查 `bun ~/.pi/agent/skills/rex-loop/scripts/rex-layout.mjs --help`。
+- Rex 主会话任务明确后同步命名，仅改默认名，保留用户命名。
 
 ## 工具、验证与输出
 

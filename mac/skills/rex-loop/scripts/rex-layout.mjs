@@ -10,7 +10,10 @@ export const HELP = `Pi 工具调用速查（示例放在工具调用里，不�
 核对  subagent({action:'status',id})  活跃时补充指令 subagent({action:'steer',id,message})
 暂停  subagent({action:'interrupt',id})  恢复 subagent({action:'resume',id,message})  终止 subagent({action:'stop',id})
 详情  subagent({action:'guide',options:{topic:'tool-reference'}})
-默认后台。用户明确要求可见才用 local，明确要求并排才调用 layout 一次。完成靠通知，不轮询。恢复后用新 ID。
+顶层用 async:true。workflow 子步骤默认省略 async 等最终结果，仅需启动回执才传 true。禁用前台派发。
+用户明确要求可见或接管才用 local。明确要求并排时，拿到本次原生 run ID 后调一次 layout，失败保留原 tab。
+主 tab 先用 rex_loop({action:'context'}) 核对。仅默认名用 rex_loop({action:'rename',name:'🔎 任务概要'}) 同步命名，用户指定优先。子代理不改名。
+独立调查可并行。完成靠通知，不轮询。恢复后用新 ID。权限未就绪、派发失败或结果未知时停止受影响分支并报告，不盲重派、不静默切换模型或后端。
 独立空终端  bun ~/.pi/agent/skills/rex-loop/scripts/rex-layout.mjs --plan 4
 明确要求后用 --panes 2|3|4 指定总数。只在当前主 pane 右侧增加空终端，不启动代理。`;
 
