@@ -44,9 +44,7 @@ link "$DOTFILES/mac/pi/agent/agents/recorder.md" "$HOME/.pi/agent/agents/recorde
 # Pi 的可写配置按需用 bun mac/pi/restore.mjs 初始化。Magpie 管理自己的扩展。
 
 # 后端 loop 扩展：目录式扩展，各自单独 link（2026-12-16 由 pi-orchestrator-rex/herdr 改名）。
-# 通用门控 pi-orchestrator 已停用（不再 link，源码保留）：子代理前台保护由
-# subagent-launch-guard.ts（*.ts 循环自动 link）+ extensions/subagent/config.json 的
-# forceTopLevelAsync 承担。
+# 顶层派发使用 pi-subagents 的 forceTopLevelAsync。workflow 异步要求见全局 AGENTS.md。
 #   pi-rex     仅在 Rex 环境注册 rex_loop
 #   pi-herdr   仅在本机 hc 终端注册 herdr_loop
 # 只保留这两条，不把上面的 *.ts 循环扩成子目录递归，也不纳管其它目录。
@@ -63,8 +61,11 @@ done
 if [ -L "$HOME/.pi/agent/extensions/pi-orchestrator" ]; then
   rm "$HOME/.pi/agent/extensions/pi-orchestrator"
 fi
-# subagent-launch-guard.ts 由上面的 *.ts 循环自动 link：停用通用门控后，
-# 由它单独承接「workflow 子代理禁止前台启动 + 权限未就绪 fail-closed」两条检查。
+# 仅清理本仓库部署的旧守卫链接，保留用户自有文件。
+old_guard="$HOME/.pi/agent/extensions/subagent-launch-guard.ts"
+if [ -L "$old_guard" ] && [ "$(readlink "$old_guard")" = "$DOTFILES/mac/pi/agent/extensions/subagent-launch-guard.ts" ]; then
+  rm "$old_guard"
+fi
 
 # ⚠️ omp 已弃用（2026-09-18 确认）：以下两条 ~/.omp 链接保留仅为历史兼容，不再新增/维护
 link "$DOTFILES/mac/omp/agent/APPEND_SYSTEM.md" "$HOME/.omp/agent/APPEND_SYSTEM.md"
