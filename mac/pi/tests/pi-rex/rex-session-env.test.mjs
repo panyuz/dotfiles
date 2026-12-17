@@ -1,5 +1,5 @@
 // rex-session-env.test.mjs — session-env.ts 的离线测试（模型 A1）
-// 运行：node --test mac/pi/tests/pi-orchestrator-rex/rex-session-env.test.mjs
+// 运行：node --test mac/pi/tests/pi-rex/rex-session-env.test.mjs
 //
 // 规则：只有“主 Pi + Rex 环境 + 合法 REX_BLOCK + REX_SESSION 缺失”才补；
 // 不覆盖已有值、不碰 Herdr、失败不写、诊断不带 argv。
@@ -13,7 +13,7 @@ import {
   inspectArgs,
   resolveRexBin,
   SHIM_ENV,
-} from "../../agent/extensions/pi-orchestrator-rex/session-env.ts";
+} from "../../agent/extensions/pi-rex/session-env.ts";
 
 const SESSION = "session:01a1ced6-842f-7d69-9f8f-c2b8670c357e";
 const BLOCK = "block:01a2736d-1dcf-7449-93d0-a6e8cc8930f7";
@@ -244,7 +244,7 @@ test("真实 rex 只读核实：补齐值合法且可被子进程继承", { skip
 });
 
 test("桥子进程：入口不补环境，也不注册 rex_loop", async () => {
-  const { isPlacedBridgeChild } = await import("../../agent/extensions/pi-orchestrator-rex/index.ts");
+  const { isPlacedBridgeChild } = await import("../../agent/extensions/pi-rex/index.ts");
   assert.equal(isPlacedBridgeChild({ PI_SUBAGENTS_HERDR_BRIDGE: "1" }), true);
   assert.equal(isPlacedBridgeChild({}), false);
   assert.equal(isPlacedBridgeChild({ PI_SUBAGENTS_HERDR_BRIDGE: "0" }), false);

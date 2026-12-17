@@ -1,5 +1,5 @@
 // entry-hook.test.mjs — 入口接线（离线，不启动 Pi、不调 rex）
-// 运行：node --test mac/pi/tests/pi-orchestrator-rex/entry-hook.test.mjs
+// 运行：node --test mac/pi/tests/pi-rex/entry-hook.test.mjs
 //
 // 核对：Rex 环境只注册一个 rex_loop 工具 + 两个钩子（before_agent_start 注入选路规则、
 // tool_result 驱动子任务自动命名）；规则注入 4 行且幂等；非原生放置的 tool_result 不动。
@@ -26,7 +26,7 @@ function cleanEnv() {
 async function loadEntry() {
   const restore = cleanEnv();
   try {
-    const mod = await import(`../../agent/extensions/pi-orchestrator-rex/index.ts?entry=${Date.now()}`);
+    const mod = await import(`../../agent/extensions/pi-rex/index.ts?entry=${Date.now()}`);
     const events = {};
     const tools = [];
     const pi = {
@@ -67,7 +67,7 @@ test("入口：非 Rex 环境与子代理进程零副作用", async () => {
   delete process.env.REX_BLOCK;
   delete process.env.REX_SESSION;
   try {
-    const mod = await import(`../../agent/extensions/pi-orchestrator-rex/index.ts?entry=${Date.now()}`);
+    const mod = await import(`../../agent/extensions/pi-rex/index.ts?entry=${Date.now()}`);
     const tools = [];
     const events = [];
     mod.default({ on: (name) => events.push(name), registerTool: (t) => tools.push(t.name) });

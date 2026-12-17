@@ -1,5 +1,5 @@
 // rex.test.mjs — 精简后的 rex 桥接离线测试（零外部依赖，mock exec）
-// 运行：node --test mac/pi/tests/pi-orchestrator-rex/rex.test.mjs
+// 运行：node --test mac/pi/tests/pi-rex/rex.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -21,7 +21,7 @@ import {
   readParentBinding,
   resolveJournalRunId,
   REX_ROUTING_LINES,
-} from "../../agent/extensions/pi-orchestrator-rex/rex.ts";
+} from "../../agent/extensions/pi-rex/rex.ts";
 
 const SESSION = "session:01a1cf41-c9f5-7b17-8916-d696304e42b0";
 const WINDOW = "window:01a2736d-1df1-7ab4-bc4f-7bca096dee5a";
@@ -31,7 +31,7 @@ const CHILD_BLOCK = "block:01a2747f-f996-7f1a-b775-bcf35efd9f52";
 const PUBLIC_RUN = "9ac47be3-92df-45a8-b59f-b294798b3157";
 const RUN = `${PUBLIC_RUN}_2a261c1214ea9ae4`;
 
-const TMP = realpathSync(mkdtempSync(join(tmpdir(), "pi-orchestrator-rex-")));
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "pi-rex-")));
 process.on("exit", () => rmSync(TMP, { recursive: true, force: true }));
 
 function writeJournal(runId, identity, agentDir = TMP) {

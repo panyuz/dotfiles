@@ -14,7 +14,7 @@ disable-model-invocation: true
 
 ## 0. 自动选路（扩展读取的固定段）
 
-`pi-orchestrator` 在 delegate / strict 主会话里读取本段标记，作为 Herdr 侧唯一的选路规则；段缺失、标记重复或超长时扩展不注入，只留 `herdr_loop` 工具自带的说明。
+`pi-herdr` 后端扩展（原 `pi-orchestrator-herdr`；通用门控 2026-12-16 已退役）在主会话读取本段标记，作为 Herdr 侧唯一的选路规则；段缺失、标记重复或超长时扩展不注入，只留 `herdr_loop` 工具自带的说明。
 
 <!-- pi-orchestrator:herdr-routing:begin -->
 - Herdr 终端（`HC_TERMINAL_ID` 有值）里，只有用户明确要求同屏，或必须现场接管（人工处理 `blocked`、必须用远端主机执行）时才走 `herdr_loop`；普通后台工作派 `subagent`，不用 Rex 的 `rex_loop`，也不调用 `rex` 脚本。

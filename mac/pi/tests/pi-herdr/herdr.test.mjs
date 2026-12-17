@@ -33,10 +33,10 @@ import {
   agentDir,
   routingPathFor,
   DEFAULT_MODEL,
-} from "../../agent/extensions/pi-orchestrator-herdr/herdr.ts";
-import { extractSection, sectionLines, clearSectionCache, readSection } from "../../agent/extensions/pi-orchestrator-herdr/routing.ts";
+} from "../../agent/extensions/pi-herdr/herdr.ts";
+import { extractSection, sectionLines, clearSectionCache, readSection } from "../../agent/extensions/pi-herdr/routing.ts";
 
-const TMP = realpathSync(mkdtempSync(join(tmpdir(), "pi-orchestrator-herdr-")));
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), "pi-herdr-")));
 process.on("exit", () => rmSync(TMP, { recursive: true, force: true }));
 
 const ADDRESS = "t7g";
@@ -776,8 +776,8 @@ test("执行端：双环境歧义时 dispatch/followup 拒绝，context/status �
 
 test("与 rex 双向无依赖：herdr.ts 不引用 rex 文件/脚本/二进制，rex.ts 不引用 herdr.ts", () => {
   const root = join(import.meta.dirname, "../../agent/extensions");
-  const herdr = readFileSync(join(root, "pi-orchestrator-herdr", "herdr.ts"), "utf8");
-  const rex = readFileSync(join(root, "pi-orchestrator-rex", "rex.ts"), "utf8");
+  const herdr = readFileSync(join(root, "pi-herdr", "herdr.ts"), "utf8");
+  const rex = readFileSync(join(root, "pi-rex", "rex.ts"), "utf8");
   assert.equal(/from\s+["']\.\/rex\.ts["']/.test(herdr), false);
   for (const banned of ["rex-dispatch", "rex-layout", "rex-report", "rex-worktab", "rex-context", "receipt-check", "REX_BLOCK", "skills/rex-loop"]) {
     assert.equal(herdr.includes(banned), false, `herdr.ts 不应引用 ${banned}`);
@@ -785,7 +785,7 @@ test("与 rex 双向无依赖：herdr.ts 不引用 rex 文件/脚本/二进制�
   // rex 侧只允许在规则文本里提 herdr_loop 作边界说明，不能有代码依赖。
   assert.equal(/from\s+["'][^"']*herdr/.test(rex), false);
   assert.equal(/import\s*\(\s*["'][^"']*herdr/.test(rex), false);
-  assert.equal(rex.includes("pi-orchestrator-herdr"), false);
+  assert.equal(rex.includes("pi-herdr"), false);
   assert.equal(rex.includes("HC_TERMINAL_ID"), false);
 });
 
@@ -879,7 +879,7 @@ function entryPi() {
 }
 
 async function loadHerdrEntry() {
-  const mod = await import(`../../agent/extensions/pi-orchestrator-herdr/index.ts?t=${Math.random()}`);
+  const mod = await import(`../../agent/extensions/pi-herdr/index.ts?t=${Math.random()}`);
   return mod.default;
 }
 
@@ -966,7 +966,7 @@ test("入口：print 模式与双环境歧义都清掉自己的规则行且不�
 });
 
 test("桥子进程：入口不注册 herdr_loop", async () => {
-  const mod = await import("../../agent/extensions/pi-orchestrator-herdr/index.ts");
+  const mod = await import("../../agent/extensions/pi-herdr/index.ts");
   assert.equal(mod.isPlacedBridgeChild({ PI_SUBAGENTS_HERDR_BRIDGE: "1" }), true);
   assert.equal(mod.isPlacedBridgeChild({}), false);
   assert.equal(mod.isPlacedBridgeChild({ PI_SUBAGENTS_HERDR_BRIDGE: "0" }), false);

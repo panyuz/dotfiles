@@ -39,13 +39,13 @@ subagent({ agent: "worker", model: "magpie/auto/deepseek-flash:low", cwd: "<任�
 
 - 必须在调用时显式写 `async: true` 与 `options.machine: "local"`；两者缺一就不是原生可见放置。
 - 它开一个后台 Rex tab（上游默认标签 `subagent-<run id 尾 8 位>`），tab 内是独立 Pi；父进程用上游同一座桥做 `steer` / `followup` / `interrupt` / `stop`，子代理可 `contact_supervisor`。
-- **自动命名**：放置成功后，`pi-orchestrator-rex` 的 `tool_result` 钩子把 tab 与同一 pane 标签改成 `🐙sub <label>`（`label` 优先，无 label 退回 `🐙sub <agent> <run 尾 4 位>`）。只用结构化 launch 数据与放置日志，不读 task 正文。
+- **自动命名**：放置成功后，`pi-rex`（原 `pi-orchestrator-rex`，2026-12-16 改名）的 `tool_result` 钩子把 tab 与同一 pane 标签改成 `🐙sub <label>`（`label` 优先，无 label 退回 `🐙sub <agent> <run 尾 4 位>`）。只用结构化 launch 数据与放置日志，不读 task 正文。
 - 两侧**各自**判定，互不牽连：tab 只在“仍是上游默认名 `subagent-<run 尾 8 位>`，且实况窗口就是放置时的 tab”时改；pane 只在“仍是原生初始标签 `shell`（或 flavor 尾段 / 上游 tab 同名）”时改。手改其中一侧就保留那一侧，另一侧仍命名；两侧都手改或标签不认识就不改（`manual-rename`）。
 - **共享主 tab 永不改名**：如果先调了 `layout`，子块已经在主 tab 里，就只命名子 pane 的 block 标签，tab 标签一律不动；子块被移到其它 tab 时也只改 pane。
 - 回报走原生：完成通知与 `subagent({ action: "status", id })`。不再写回执文件、不再 `rex send` 通知，也不再登记 peer。
 - 前置（任一不满足就不用原生放置，也不用任何自建派发脚本，直接报告原因）：
 
-1. 本 Pi 跑在 Rex tab 内且 `REX_SESSION` 可用。Rex 1.0.2 只给 `REX_BLOCK` + `REX_SERVER`；`pi-orchestrator-rex` 入口用只读 `rex block inspect "$REX_BLOCK" --json` 核实 session 后补到本进程，失败时 stderr 有一行 `[pi-orchestrator-rex] 未补 REX_SESSION（<code>）：…`，此时不启用。`PI_ORCHESTRATOR_REX_SESSION_SHIM=off` 可关掉补齐。
+1. 本 Pi 跑在 Rex tab 内且 `REX_SESSION` 可用。Rex 1.0.2 只给 `REX_BLOCK` + `REX_SERVER`；`pi-rex` 入口用只读 `rex block inspect "$REX_BLOCK" --json` 核实 session 后补到本进程，失败时 stderr 有一行 `[pi-orchestrator-rex] 未补 REX_SESSION（<code>）：…`，此时不启用。`PI_ORCHESTRATOR_REX_SESSION_SHIM=off` 可关掉补齐。
 2. 上游核验通过：pi-subagents 自己跑 `rex session inspect <session> --json`，会话不存在 / 不可达 / 身份不符都在建窗前失败。
 3. `cwd` 是本机真实目录。原生放置不支持 worktree、本地扩展路径、进程环境、嵌套派发、权限规则、`toolBudget`、`outputSchema`；`cwd` 必须是已存在目录，且子会话只加载它自己的配置。
 4. **短查询显式传 `output: false`**：`scout` 等内置 agent 自带 `output: context.md`，会给子会话下自动写文件的指令，写到 `cwd` 之外时就会引发 `external_directory` 的 ask。默认写法：
@@ -130,7 +130,7 @@ bun "<rex-loop技能目录>/scripts/rex-context.mjs"
 已删除（无活跃引用、已备份）：`rex-dispatch.mjs`、`rex-worktab.mjs`、`rex-layout.mjs`、`rex-repair.mjs`、`rex-report.mjs`、`receipt-check.mjs`、`receipt-protocol.mjs`、`wait-report.mjs`、`rex-probe.test.mjs` 及对应测试。派发、跟进、回执、登记、布局全部由 pi-subagents 原生负责，没有可回退的自建路径。
 
 - 停止使用原生放置时，删掉 `machine` 字段回到后台 runner 即可；`PI_ORCHESTRATOR_REX_SESSION_SHIM=off` 只关 `REX_SESSION` 补齐。
-- `REX_SESSION` 补齐是临时兼容层：上游 #3409（Rex 终端自带 `REX_SESSION`）发布后，按 `pi-orchestrator-rex/session-env.ts` 末尾条件删除。
+- `REX_SESSION` 补齐是临时兼容层：上游 #3409（Rex 终端自带 `REX_SESSION`）发布后，按 `pi-rex/session-env.ts` 末尾条件删除。
 
 ## 7. 暂停、失败、恢复与退出
 

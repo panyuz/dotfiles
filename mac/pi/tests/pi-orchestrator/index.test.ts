@@ -718,10 +718,13 @@ function announcePermission(h: any, sessionId?: string) {
     !globalAgentsMd.includes("label 写 2–4") && !globalAgentsMd.includes("强度默认 low") && !globalAgentsMd.includes("多步依赖执行时走 loop"),
     "AGENTS.md 与注入策略重复",
   );
+  // 2026-12-16 起 pi-orchestrator 停载（软链删除，源码保留），兜底路由节随之删除；
+  // 全局 AGENTS.md 改为独立软规则（执行与委派），不再服务扩展注入的分工契约。
   check(
-    "AGENTS.md 只留兜底：删掉代理分工小节",
-    !globalAgentsMd.includes("## 代理分工") && !globalAgentsMd.includes("**常设授权**") && globalAgentsMd.includes("## 兜底路由"),
-    "AGENTS.md 仍有重复小节",
+    "AGENTS.md 已随退役删除兜底路由，代理分工软规则独立成节",
+    !globalAgentsMd.includes("## 代理分工") && !globalAgentsMd.includes("**常设授权**") &&
+      !globalAgentsMd.includes("## 兜底路由") && globalAgentsMd.includes("## 执行与委派"),
+    "AGENTS.md 与退役契约不一致",
   );
   check("AGENTS.md 常驻字符受限（<= 3800）", globalAgentsMd.length <= 3800, String(globalAgentsMd.length));
   check(
@@ -806,8 +809,8 @@ function announcePermission(h: any, sessionId?: string) {
 {
   const files = {
     generic: join(EXT_ROOT, "pi-orchestrator/index.ts"),
-    herdr: join(EXT_ROOT, "pi-orchestrator-herdr/index.ts"),
-    rex: join(EXT_ROOT, "pi-orchestrator-rex/index.ts"),
+    herdr: join(EXT_ROOT, "pi-herdr/index.ts"),
+    rex: join(EXT_ROOT, "pi-rex/index.ts"),
   };
   const generic = readFileSync(files.generic, "utf8");
   const herdr = readFileSync(files.herdr, "utf8");
@@ -819,7 +822,7 @@ function announcePermission(h: any, sessionId?: string) {
   }
   check("herdr 与 rex 的 key 不同", /ROUTING_KEY = "herdr-routing"/.test(herdr) && /ROUTING_KEY = "rex-routing"/.test(rex));
   const importsDir = (source: string, dir: string) => new RegExp(`from\\s+["'][^"']*${dir}`).test(source);
-  check("后端互不 import", importsDir(herdr, "pi-orchestrator-rex") === false && importsDir(rex, "pi-orchestrator-herdr") === false);
+  check("后端互不 import", importsDir(herdr, "pi-rex") === false && importsDir(rex, "pi-herdr") === false);
   check("后端不 import 通用扩展", importsDir(herdr, "pi-orchestrator/") === false && importsDir(rex, "pi-orchestrator/") === false);
 }
 

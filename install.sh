@@ -40,15 +40,28 @@ for ext_file in "$DOTFILES"/mac/pi/agent/extensions/*.ts; do
   link "$ext_file" "$HOME/.pi/agent/extensions/$(basename "$ext_file")"
 done
 
-# pi-orchestrator：目录式扩展，拆成三个目录，各自单独 link。
-# 只保留这三条，不把上面的 *.ts 循环扩成子目录递归，也不纳管其它目录。
-#   pi-orchestrator         通用门控（档位/工具集/状态），不依赖任何 loop 后端
-#   pi-orchestrator-rex     仅在 Rex 环境注册 rex_loop
-#   pi-orchestrator-herdr   仅在本机 hc 终端注册 herdr_loop
-# 三条必须同时存在：缺后端那条只是少一个接口，缺通用那条则不会收紧工具集。
-for orch_ext in pi-orchestrator pi-orchestrator-rex pi-orchestrator-herdr; do
+# 后端 loop 扩展：目录式扩展，各自单独 link（2026-12-16 由 pi-orchestrator-rex/herdr 改名）。
+# 通用门控 pi-orchestrator 已停用（不再 link，源码保留）：子代理前台保护由
+# subagent-launch-guard.ts（*.ts 循环自动 link）+ extensions/subagent/config.json 的
+# forceTopLevelAsync 承担。
+#   pi-rex     仅在 Rex 环境注册 rex_loop
+#   pi-herdr   仅在本机 hc 终端注册 herdr_loop
+# 只保留这两条，不把上面的 *.ts 循环扩成子目录递归，也不纳管其它目录。
+for orch_ext in pi-rex pi-herdr; do
   link "$DOTFILES/mac/pi/agent/extensions/$orch_ext" "$HOME/.pi/agent/extensions/$orch_ext"
 done
+# 旧名链接若仍在，清掉（改名后不留双注册入口）。
+for old_ext in pi-orchestrator-rex pi-orchestrator-herdr; do
+  if [ -L "$HOME/.pi/agent/extensions/$old_ext" ]; then
+    rm "$HOME/.pi/agent/extensions/$old_ext"
+  fi
+done
+# 旧通用门控链接若仍在，清掉（停用后不留加载入口）。
+if [ -L "$HOME/.pi/agent/extensions/pi-orchestrator" ]; then
+  rm "$HOME/.pi/agent/extensions/pi-orchestrator"
+fi
+# subagent-launch-guard.ts 由上面的 *.ts 循环自动 link：停用通用门控后，
+# 由它单独承接「workflow 子代理禁止前台启动 + 权限未就绪 fail-closed」两条检查。
 
 # ⚠️ omp 已弃用（2026-09-18 确认）：以下两条 ~/.omp 链接保留仅为历史兼容，不再新增/维护
 link "$DOTFILES/mac/omp/agent/APPEND_SYSTEM.md" "$HOME/.omp/agent/APPEND_SYSTEM.md"

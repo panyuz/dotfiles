@@ -1,5 +1,5 @@
 // child-label.test.mjs — 原生 placed 子任务自动命名（离线 fixture，零外部依赖）
-// 运行：node --test mac/pi/tests/pi-orchestrator-rex/child-label.test.mjs
+// 运行：node --test mac/pi/tests/pi-rex/child-label.test.mjs
 //
 // fixture 结构对齐真实数据：`rex session inspect --json` 的 windows[].layers[].blocks[]，
 // 未改名的 terminal.shell block 标签是 `shell`、带 `flavor`；tab 标签是上游的
@@ -19,7 +19,7 @@ import {
   isLocalPlacement,
   isNativeBlockLabel,
   isTargetLabel,
-} from "../../agent/extensions/pi-orchestrator-rex/child-label.ts";
+} from "../../agent/extensions/pi-rex/child-label.ts";
 
 const SESSION = "session:01a1cf41-c9f5-7b17-8916-d696304e42b0";
 const OTHER_SESSION = "session:01a2ffff-0000-7000-8000-000000000000";
