@@ -13,15 +13,7 @@
 
 ## 会话命名
 
-- 主会话任务明确后，主动用“emoji + 具体任务”命名，例如“🔧 修复 SMB 上传”。保留便于搜索的关键词，不加项目名前缀。用户指定的名称优先。
-- 主任务切换时主动更新名称；同一任务的追问、排错和延伸保持原名。仅自动改默认名，或能确认由本会话代理自动设置且未被手动改动的名称；来源不明保留已有名称。
-- 在 Rex 或 Herdr 中先用对应工具的 `context` 核对当前 tab。独占且 tab 和 Pi 名称均符合上述自动改名条件时，用一次 rename 同步命名 tab 和 Pi 会话，成功后不重复调用：
-  - `rex_loop({action:"rename", name:"🔧 修复 SMB 上传"})`
-  - `herdr_loop({action:"rename", name:"🔧 修复 SMB 上传"})`（先 `herdr_loop({action:"context"})` 核对）
-  - `rename_current_session({name:"🔧 修复 SMB 上传"})`
-  共享 tab 或仅使用 Pi 时只用 `rename_current_session`。不用纯 Shell 命令伪造同步。
-- 保留手动命名，无法确认时不覆盖已有名称。子代理和 peer 不改主会话或主 tab 名。
-- 已有 Pi 会话内直接输入 `/name 🔧 修复 SMB 上传`；Shell 新建时用 `pi --name "🔧 修复 SMB 上传"`。
+每个新任务明确后，主会话用“emoji + 具体任务”（如“🔧 修复 SMB 上传”）同时命名 Rex session（`rex session rename`）和 Rex tab/window（`rex window rename`）；Rex tab 与 Pi session 必须同名，用户指定名称优先。追问、排错和延伸保持原名，主任务切换时重新命名。子代理和 peer 不改主会话或主 tab 名。仅用 Pi 时可用 `rename_current_session`；已有会话内用 `/name <名称>`，Shell 新建用 `pi --name "<名称>"`。
 
 ## 安全
 
