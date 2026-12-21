@@ -1,10 +1,12 @@
 // rex.ts — Rex 侧最小桥接（Pi 扩展模块，非真源部署件）
 //
 // 由 pi-orchestrator-rex 入口在 Rex 环境调用一次，注册唯一工具 rex_loop。
-// 只有四个动作：
+// 固定六个动作：
 //   context  只读坐标（whoami 核验过的 session / window / block + 当前窗口 pane 列表）
-//   status   只读主 pane 的 program_status 与是否 blocked
+//   status   只读主 pane 的 program_status 与是否 blocked（附带同屏准入状态展示）
 //   rename   只改 whoami 所在主 tab 名，并同步本 Pi 会话名
+//   enable   显式开启本 tab 的同屏准入（默认关闭；回报“同屏已启用”，不动布局）
+//   disable  显式关闭本 tab 的同屏准入（回报“同屏已关闭”）
 //   layout   「显式同屏」时才用的安全辅助：把一条**已验证归属**的原生子 tab 并排到主 block 旁。
 //            目标几何（用户明确要求）：主 pane 40%、右侧 60%、右列最多 3 个上下等分；
 //            放置前先惰性回收右侧已终态的同屏 pane（complete/failed/stopped），完成任务后的
@@ -43,6 +45,7 @@ import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { consentGateReason, consentKey, createConsentStore, readSessionId, type ConsentStore } from "./consent.ts";
 import { createChildLabeler, isLocalPlacement } from "./child-label.ts";
 import { reclaimFinishedPanes, type OwnedPane } from "./reclaim.ts";
 import {
@@ -61,7 +64,7 @@ export const SCRIPT_DIR = "/Users/panyu/.pi/agent/skills/rex-loop/scripts";
 export const BUN = "/opt/homebrew/bin/bun";
 export const REX = "rex";
 
-export const ACTIONS = ["context", "status", "rename", "layout"] as const;
+export const ACTIONS = ["context", "status", "rename", "layout", "enable", "disable"] as const;
 export type Action = (typeof ACTIONS)[number];
 
 export const SIDES = ["right", "left"] as const;
@@ -212,6 +215,8 @@ export type RexRuntimeOptions = {
   tempRoot?: string;
   /** journal 短重试参数与 sleep 注入（离线测试用）；缺省 JOURNAL_WAIT + 真实 setTimeout。 */
   journalWait?: { attempts?: number; intervalMs?: number; sleep?: (ms: number) => Promise<void> };
+  /** 同屏准入状态存储注入（离线测试用）；缺省新建进程内 store。 */
+  consent?: ConsentStore;
 };
 
 const fail = (code: string, error: string, extra: Record<string, unknown> = {}): ToolResult => ({
@@ -283,8 +288,16 @@ export function publicRunIds(journalRunId: string): string[] {
   return out;
 }
 
-/** 能启动原生放置（或 workflow 子代理）的工具名；只从这些结构化结果里取 run id。 */
-export const PLACED_LAUNCH_TOOLS = ["subagent", "subagent_launch"] as const;
+/** 能启动原生放置（或 workflow 子代理）的工具名；只从这些结构化结果里取 run id。
+ *  `subagent_workflow` 是 0.90 的 workflow 脚本入口（顶层 `subagent` 已拒绝 `workflow` 字段）。 */
+export const PLACED_LAUNCH_TOOLS = ["subagent", "subagent_launch", "subagent_workflow"] as const;
+
+/**
+ * 同屏准入门覆盖的派发工具（与 PLACED_LAUNCH_TOOLS 同集）：只看这些工具调用入参里的
+ * `machine: "local"`（0.91 schema 中 `machine` 在 `subagent` / `subagent_workflow` 的
+ * `options` 里；`subagent_launch` 入参没有 machine 字段，天然不命中）。
+ */
+export const GATED_LAUNCH_TOOLS = PLACED_LAUNCH_TOOLS;
 
 export type ParentBinding =
   | { ok: true; sessionId: string; runs: Set<string>; localRuns: Set<string> }
@@ -293,9 +306,13 @@ export type ParentBinding =
 function collectRunIds(value: unknown, into: Set<string>, depth: number): void {
   if (!value || typeof value !== "object" || depth > 3) return;
   const record = value as Record<string, unknown>;
-  for (const key of ["runId", "asyncId"] as const) {
-    const id = record[key];
-    if (typeof id === "string" && id.trim()) into.add(id.trim());
+  // workflow 聚合结果 fail-closed：只递归 `results[]` 里已登记的子 run；顶层 runId/asyncId
+  // 是 workflow 自己的 run（没有独立 pane），不能进布局/回收的归属集合。
+  if (record.mode !== "workflow") {
+    for (const key of ["runId", "asyncId"] as const) {
+      const id = record[key];
+      if (typeof id === "string" && id.trim()) into.add(id.trim());
+    }
   }
   const results = record["results"];
   if (Array.isArray(results)) for (const item of results) collectRunIds(item, into, depth + 1);
@@ -449,6 +466,19 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
   };
 
   const role = () => String(env.PI_LOOP_ROLE ?? "").trim();
+  /** 同屏准入状态：复合键（Pi session + Rex session/window/主 block）绑定，默认关闭；只有 enable/disable 动作写。 */
+  const consent: ConsentStore = options.consent ?? createConsentStore();
+
+  /** 当前 tab 的复合准入键：Rex identity（whoami 核验）+ 本 Pi session id；任一分量缺失返回 ""。 */
+  function consentKeyNow(id: { ok: true; value: any } | ToolResult, ctx?: unknown): string {
+    if (!id.ok) return "";
+    return consentKey({
+      piSessionId: readSessionId(ctx),
+      rexSessionId: String(id.value?.session_id ?? ""),
+      rexWindowId: String(id.value?.window_id ?? ""),
+      rexBlockId: String(id.value?.block_id ?? ""),
+    });
+  }
 
   async function script(name: string, args: string[], timeout: number, signal?: AbortSignal) {
     return exec(BUN, [join(scriptDir, name), ...args], { timeout, signal });
@@ -529,7 +559,7 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
   }
 
   /** 主 pane 实况：只报本 pane，不聚合 peer（peer 状态归 pi-subagents 原生 status）。 */
-  async function actionStatus(signal?: AbortSignal): Promise<ToolResult> {
+  async function actionStatus(signal?: AbortSignal, ctx?: unknown): Promise<ToolResult> {
     const id = await identity(signal);
     if (!id.ok) return id;
     const { session_id, block_id, window_id } = id.value;
@@ -546,8 +576,88 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
       state: probe.record?.state ?? null,
       msg: probe.record?.msg ?? null,
       blocked: probe.record?.state === "blocked",
+      // 同屏准入状态只读展示：不在这里改状态，改动只能走 enable/disable。
+      same_screen: consent.enabled(consentKeyNow(id, ctx)) ? "enabled" : "disabled",
       peers_hint: 'Rex 内可见的子任务用 subagent({ action: "status", id }) 查；本工具不再聚合 peer',
     };
+  }
+
+  /**
+   * 同屏准入：显式 enable。默认关闭；状态绑定**当前 tab**（whoami 核验的 Rex
+   * session+window+主 block）加本 Pi session id，多个 Rex tab 并行同屏时互不影响，
+   * 新 tab 默认关闭。不操作窗口布局、不派发任何东西；只改状态并明确回报“同屏已启用”。
+   */
+  async function actionEnable(ctx?: unknown): Promise<ToolResult> {
+    if (role() === "peer") {
+      return fail("peer-no-consent", "PI_LOOP_ROLE=peer：peer 不能变更同屏准入状态");
+    }
+    const id = await identity();
+    if (!id.ok) {
+      return fail(id.code ?? "identity-failed", `同屏准入前先核验本 tab 的 Rex 坐标：${id.error ?? "坐标读取失败"}`);
+    }
+    const key = consentKeyNow(id, ctx);
+    if (!consent.enable(key)) {
+      return fail("parent-unbound", "读不到本 Pi 会话 ID 或 Rex 坐标不完整，无法绑定同屏准入状态；拒绝开启");
+    }
+    return {
+      ok: true,
+      code: "ok",
+      consent: true,
+      session_id: id.value.session_id,
+      window_id: id.value.window_id,
+      block_id: id.value.block_id,
+      message: "同屏已启用",
+      instruction:
+        '同屏已启用：本 tab 内 subagent / subagent_workflow 的 options.machine="local" 放行，' +
+        '走 pi-subagents 原生放置后再用 rex_loop layout 并排。其它 tab 与会话不受影响；用 disable 关闭本 tab。',
+    };
+  }
+
+  /** 同屏准入：显式 disable，只关本 tab，回到默认关闭并回报“同屏已关闭”。 */
+  async function actionDisable(ctx?: unknown): Promise<ToolResult> {
+    if (role() === "peer") {
+      return fail("peer-no-consent", "PI_LOOP_ROLE=peer：peer 不能变更同屏准入状态");
+    }
+    const id = await identity();
+    if (!id.ok) {
+      return fail(id.code ?? "identity-failed", `关闭同屏准入前先核验本 tab 的 Rex 坐标：${id.error ?? "坐标读取失败"}`);
+    }
+    const key = consentKeyNow(id, ctx);
+    if (!key) {
+      return fail("parent-unbound", "读不到本 Pi 会话 ID 或 Rex 坐标不完整，无法定位要关闭的准入状态");
+    }
+    const was = consent.enabled(key);
+    consent.disable(key);
+    return {
+      ok: true,
+      code: "ok",
+      consent: false,
+      session_id: id.value.session_id,
+      window_id: id.value.window_id,
+      block_id: id.value.block_id,
+      changed: was,
+      message: "同屏已关闭",
+      instruction: '同屏已关闭（仅本 tab）：machine="local" 的可见放置重新被拒；其它 tab 不受影响，普通后台派发不受影响。',
+    };
+  }
+
+  /**
+   * 同屏准入门（tool_call 前置，不是事后 layout 拦截）：
+   *   - 只看 subagent / subagent_workflow / subagent_launch 的入参；`machine: "local"`
+   *     才需要准入（其余值是 SSH/Herdr 机器，不是本终端可见放置）。
+   *   - 未 enable（含读不到 Rex 坐标 / Pi session id）→ block，错误里写明怎么开、后台怎么走。
+   *   - 普通后台派发、管理/控制/查询动作、无 machine 字段的 subagent_launch 审批：一律放行。
+   *   - store 从未 enable 过时走零 exec 快速拒绝，不给每次后台调用加坐标探测开销。
+   * 返回 undefined 表示放行（Pi 约定），与 pi-orchestrator 的 tool_call 拦截同一形状。
+   */
+  async function guard(toolName: string, input: unknown, ctx: unknown): Promise<{ block: true; reason: string } | undefined> {
+    if (!(GATED_LAUNCH_TOOLS as readonly string[]).includes(String(toolName ?? ""))) return undefined;
+    if (!isLocalPlacement(input)) return undefined;
+    if (!consent.anyEnabled()) return { block: true, reason: consentGateReason() };
+    const id = await identity();
+    if (!id.ok) return { block: true, reason: consentGateReason() };
+    if (consent.enabled(consentKeyNow(id, ctx))) return undefined;
+    return { block: true, reason: consentGateReason() };
   }
 
   /** 实况窗口标签；读不到返回 null，由调用方拒绝，不猜目标。 */
@@ -1009,11 +1119,15 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
         case "context":
           return await actionContext(opts.signal);
         case "status":
-          return await actionStatus(opts.signal);
+          return await actionStatus(opts.signal, opts.ctx);
         case "rename":
           return await actionRename(params, opts.signal);
         case "layout":
           return await actionLayout(params, opts.signal, opts.ctx);
+        case "enable":
+          return await actionEnable(opts.ctx);
+        case "disable":
+          return await actionDisable(opts.ctx);
         default:
           return fail("invalid-params", `未知动作：${action}`);
       }
@@ -1034,7 +1148,7 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
     conflict,
   });
 
-  return { run, role, journal: readJournal, children };
+  return { run, role, guard, consent, journal: readJournal, children };
 }
 
 /** 工具参数：纯 JSON Schema，无命令、无 argv、无自由路径字段。 */
@@ -1045,7 +1159,7 @@ export const parameters = {
       type: "string",
       enum: [...ACTIONS],
       description:
-        "context 读本 pane 坐标；status 查本 pane 运行状态；rename 改当前主 tab 名；layout 把本次原生放置的子 tab 并排到主 block 旁（仅在用户明确要求同屏时用）",
+        "context 读本 pane 坐标；status 查本 pane 运行状态；rename 改当前主 tab 名；enable/disable 开关本 tab 的同屏准入（默认关闭）；layout 把本次原生放置的子 tab 并排到主 block 旁（仅在用户明确要求同屏时用）",
     },
     name: {
       type: "string",
@@ -1064,12 +1178,12 @@ export const parameters = {
 };
 
 const DESCRIPTION =
-  "Rex bridge: read this pane's coordinates/state, name the verified main tab, and place a native child tab side by side on request. " +
-  "It does not dispatch, follow up, or write receipts; Rex-visible agents go through pi-subagents async + options.machine='local'. " +
+  "Rex bridge: read this pane's coordinates/state, name the verified main tab, toggle this tab's same-screen consent, and place a native child tab side by side on request. " +
+  "machine:'local' placement is denied until this tab's rex_loop enable; it does not dispatch, follow up, or write receipts. " +
   "Fixed actions only: no commands, argv, arbitrary blocks or labels; layout accepts only a registered run id and leaves the native tab on failure.";
 
 const SNIPPET =
-  "Read Rex coordinates/state, name the main tab, or place this session's native child tab beside the main block (fixed argv)";
+  "Read Rex coordinates/state, name the main tab, toggle same-screen consent for this tab, or place this session's native child tab beside the main block (fixed argv)";
 
 /**
  * 工具描述区的边界行：只写“本工具能做什么、不能做什么”。
@@ -1077,17 +1191,17 @@ const SNIPPET =
  * `pi-orchestrator[rex-routing]` 行负责（见 REX_ROUTING_LINES），这里不复述，避免同一会话出现两份。
  */
 const GUIDELINES = [
-  "Fixed actions only: context, status, rename, layout (only this session's run id, on explicit side-by-side). Never dispatch, follow up, write receipts, or accept commands, argv and arbitrary labels.",
-  "With PI_LOOP_ROLE=peer: run and report only; no layout, rename or dispatch.",
+  "Fixed actions only: context, status, rename, enable/disable (this tab's same-screen consent, off by default), layout (only this session's run id, on explicit side-by-side). Never dispatch, follow up, write receipts, or accept commands, argv and arbitrary labels.",
+  "With PI_LOOP_ROLE=peer: run and report only; no layout, rename, consent changes or dispatch.",
 ];
 
 /** Rex 侧选路规则（随环境注入系统提示的固定行）。 */
 export const REX_ROUTING_LINES = [
-  "Default: background subagents. Rex-visible only on explicit same-screen/live-interrupt request: subagent({ agent, task, async: true, options: { machine: 'local' } }).",
+  "Default: background subagents. Rex-visible needs tab consent: rex_loop({action:'enable'}) first, then subagent({agent, task, async: true, options: { machine: 'local' }}).",
   "Placement owns pane, bridge, steer/interrupt/stop and reporting; no second dispatch path. interrupt pauses (resumable), stop terminates.",
-  "rex_loop: context, status, rename (main tab + Pi session), layout (explicit side-by-side only, this session's run id; main 40% + up to three equal right panes).",
+  "rex_loop: context, status, rename, enable/disable (per-tab consent, off by default), layout (this session's run id only; main 40% + up to three equal right panes).",
   "Finished same-screen panes stay visible; next layout reclaims terminal (complete/failed/stopped), parent-bound panes before placing; one attempt, failures reported.",
-  "Child tab/pane labels auto-name to 🐙sub + label (or agent + run id); never overwrite a manual rename or the shared main tab; peers name only their own session.",
+  "Child tab/pane labels auto-name to 🐙sub + sessionName/label (or agent + run id); never overwrite manual renames or the shared main tab; peers name only their own session.",
 ];
 
 export function registerRex(pi: ExtensionAPI, options: RexRuntimeOptions = {}) {

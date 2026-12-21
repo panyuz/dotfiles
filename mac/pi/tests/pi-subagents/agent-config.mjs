@@ -46,8 +46,8 @@ const SUPPORTED_OVERRIDE_FIELDS = new Set([
 /** 主角色集合：新增角色属扩大编排面，必须有明确授权。 */
 const ROLES = ["scout", "worker", "recorder"];
 
-/** 子代理不得再派发：递归工具名不进任何角色的白名单。 */
-const DISPATCH_TOOLS = ["subagent", "subagents_enable", "rex_loop", "herdr_loop"];
+/** 子代理不得再派发：递归工具名不进任何角色的白名单（0.91 无 subagents_enable，已换 subagent_workflow）。 */
+const DISPATCH_TOOLS = ["subagent", "subagent_workflow", "subagent_launch", "rex_loop", "herdr_loop"];
 
 const skip = !existsSync(SETTINGS) || !existsSync(DISCOVERY);
 

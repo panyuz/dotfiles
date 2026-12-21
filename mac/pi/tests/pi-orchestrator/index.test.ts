@@ -14,7 +14,9 @@ const EXT = join(HERE, "../../agent/extensions/pi-orchestrator/index.ts");
 const EXT_ROOT = resolve(HERE, "../../agent/extensions");
 const REPO = resolve(HERE, "../../..");
 
-/** 通用工具箱；loop 接口由后端扩展提供，测试按需追加。 */
+/** 通用工具箱；loop 接口由后端扩展提供，测试按需追加。
+ *  工具面以 pi-subagents 0.91 为准：控制类是独立的 subagent_* 工具，
+ *  `bg_wait` / `subagent_supervisor` / `subagents_enable` 已在上游移除。 */
 const BASE_TOOLS = [
   "read",
   "bash",
@@ -28,9 +30,15 @@ const BASE_TOOLS = [
   "fetch_content",
   "mcp__docs__search",
   "subagent",
-  "bg_wait",
+  "subagent_workflow",
+  "subagent_agents",
+  "subagent_status",
+  "subagent_steer",
+  "subagent_resume",
+  "subagent_stop",
+  "subagent_wait",
+  "subagent_reply",
   "contact_supervisor",
-  "subagent_supervisor",
   "ask_user_question",
   "rename_current_session",
 ];
@@ -199,8 +207,11 @@ function announcePermission(h: any, sessionId?: string) {
   for (const name of ["codemode", "tool_search", "edit", "write", "web_search", "grep", "mcp__docs__search"]) {
     check(`delegate 拦截 ${name}`, (await tc({ toolName: name, input: {} }, b.ctx))?.block === true);
   }
-  for (const name of ["ask_user_question", "rename_current_session", "bg_wait", "contact_supervisor", "subagent_supervisor"]) {
+  for (const name of ["ask_user_question", "rename_current_session", "contact_supervisor", "subagent_status", "subagent_wait", "subagent_stop", "subagent_steer", "subagent_resume", "subagent_reply", "subagent_agents"]) {
     check(`delegate 放行 ${name}`, (await tc({ toolName: name, input: {} }, b.ctx)) === undefined);
+  }
+  for (const name of ["bg_wait", "subagent_supervisor", "subagents_enable"]) {
+    check(`delegate 拦截已移除的 ${name}`, (await tc({ toolName: name, input: {} }, b.ctx))?.block === true);
   }
   check("delegate 状态显示", String(b.statuses["pi-orchestrator"]).includes("delegate"), String(b.statuses["pi-orchestrator"]));
   check("通用扩展不注册 loop 工具", b.registered.length === 0, JSON.stringify(b.registered.map((t: any) => t.name)));
@@ -216,20 +227,27 @@ function announcePermission(h: any, sessionId?: string) {
     "strict 放行执行派发（显式 async:true）",
     (await s2.handlers("tool_call")[0]({ toolName: "subagent", input: { agent: "scout", task: "t", async: true } }, s2.ctx)) === undefined,
   );
-  for (const name of ["subagents_enable", "ask_user_question"]) {
-    check(`strict 放行 ${name}`, (await s2.handlers("tool_call")[0]({ toolName: name, input: {} }, s2.ctx)) === undefined);
-  }
+  check("strict 放行 ask_user_question", (await s2.handlers("tool_call")[0]({ toolName: "ask_user_question", input: {} }, s2.ctx)) === undefined);
+  check("strict 拦截已移除的 subagents_enable", (await s2.handlers("tool_call")[0]({ toolName: "subagents_enable", input: {} }, s2.ctx))?.block === true);
+  check(
+    "strict 放行 workflow 派发（显式 async:true）",
+    (await s2.handlers("tool_call")[0]({ toolName: "subagent_workflow", input: { script: "...", async: true } }, s2.ctx)) === undefined,
+  );
+  check(
+    "strict 拦 workflow 派发（省略 async）",
+    (await s2.handlers("tool_call")[0]({ toolName: "subagent_workflow", input: { script: "..." } }, s2.ctx))?.block === true,
+  );
   for (const loop of LOOP_TOOLS) {
     check(`strict 放行 ${loop} 查询`, (await s2.handlers("tool_call")[0]({ toolName: loop, input: { action: "status" } }, s2.ctx)) === undefined);
     check(`strict 放行 ${loop} dispatch`, (await s2.handlers("tool_call")[0]({ toolName: loop, input: { action: "dispatch" } }, s2.ctx)) === undefined);
   }
   check("strict 未写 async 的执行派发被拒", (await s2.handlers("tool_call")[0]({ toolName: "subagent", input: { agent: "scout", task: "t" } }, s2.ctx))?.block === true);
-  for (const name of ["bg_wait", "contact_supervisor", "subagent_supervisor", "bash", "read"]) {
+  for (const name of ["subagent_status", "subagent_wait", "contact_supervisor", "bash", "read"]) {
     check(`strict 拦截 ${name}`, (await s2.handlers("tool_call")[0]({ toolName: name, input: {} }, s2.ctx))?.block === true);
   }
   check(
     "strict 工具集更窄",
-    s2.active().sort().join(",") === "ask_user_question,herdr_loop,rex_loop,subagent",
+    s2.active().sort().join(",") === "ask_user_question,herdr_loop,rex_loop,subagent,subagent_workflow",
     s2.active().join(","),
   );
   clearDelegationEnv();
@@ -298,7 +316,7 @@ function announcePermission(h: any, sessionId?: string) {
   for (const input of [{ action: "status", id: "r1" }, { action: "list" }, { action: "resume", id: "r1", message: "继续" }]) {
     check(`无信号：管理动作不被拦：${input.action}`, (await tc({ toolName: "subagent", input }, b.ctx)) === undefined);
   }
-  check("无信号：加载器不被拦", (await tc({ toolName: "subagents_enable", input: {} }, b.ctx)) === undefined);
+  check("无信号：管理/控制工具（subagent_status）不被拦", (await tc({ toolName: "subagent_status", input: {} }, b.ctx)) === undefined);
   check("无信号：status 标 absent 与封闭", /permission: absent.*执行派发已封闭/.test(await statusText(b)), await statusText(b));
   check("无信号：给出人类提示", b.notifications.some((n: any) => String(n.text).includes("执行派发已封闭")));
 
@@ -324,7 +342,7 @@ function announcePermission(h: any, sessionId?: string) {
   ]) {
     check(`有信号：管理/控制动作不被拦：${input.action}`, (await tc({ toolName: "subagent", input }, b.ctx)) === undefined);
   }
-  check("有信号：加载器不被拦", (await tc({ toolName: "subagents_enable", input: {} }, b.ctx)) === undefined);
+  check("有信号：管理/控制工具（subagent_status）不被拦", (await tc({ toolName: "subagent_status", input: {} }, b.ctx)) === undefined);
   check("有信号：前台 workflow 外包调用被拦", (await tc({ toolName: "subagent", input: { workflow: true, async: false } }, b.ctx))?.block === true);
   check("有信号：命名 workflow（parallel）前台被拦", (await tc({ toolName: "subagent", input: { workflow: "parallel", async: false } }, b.ctx))?.block === true);
   check("有信号：省略 async 的 workflow 外包调用被拦", (await tc({ toolName: "subagent", input: { workflow: true } }, b.ctx))?.block === true);
@@ -465,7 +483,7 @@ function announcePermission(h: any, sessionId?: string) {
     JSON.stringify(peerOpts.promptGuidelines),
   );
   const guard = peer.handlers("tool_call")[0];
-  for (const name of ["subagent", "subagents_enable", ...LOOP_TOOLS]) {
+  for (const name of ["subagent", "subagent_workflow", ...LOOP_TOOLS]) {
     check(`peer 禁止递归 ${name}`, (await guard({ toolName: name, input: {} }, makeCtx().ctx))?.block === true);
   }
   for (const name of ["bash", "read", "edit", "write", "web_search", "codemode", "ask_user_question"]) {
@@ -577,20 +595,17 @@ function announcePermission(h: any, sessionId?: string) {
   clearDelegationEnv();
 }
 
-// 7. loader-only 模型：加载器放行，启用后 subagent 生效
+// 7. workflow-only 模型：只注册 subagent_workflow 也算派发路径，delegate 保留并可派发
 {
   clearDelegationEnv();
-  const loaderOnly = ["read", "bash", "subagents_enable", "ask_user_question"];
-  const b = await boot(loaderOnly);
-  check("loader-only 仍 delegate", b.active().includes("subagents_enable") && !b.active().includes("bash"), b.active().join(","));
+  const workflowOnly = ["read", "bash", "subagent_workflow", "ask_user_question"];
+  const b = await boot(workflowOnly);
+  check("workflow-only 仍 delegate", b.active().includes("subagent_workflow") && !b.active().includes("bash"), b.active().join(","));
   announcePermission(b);
-  b.pi.registerTool({ name: "subagent", defaultActive: false });
-  b.pi.setActiveTools([...b.active(), "subagent"]);
   const opts: any = { promptGuidelines: [], selectedTools: [...b.active()] };
   await runBefore(b, opts);
-  check("加载后 subagent 仍在活动集", b.active().includes("subagent"), b.active().join(","));
-  check("加载后 subagent 在 selectedTools", opts.selectedTools.includes("subagent"), JSON.stringify(opts.selectedTools));
-  check("加载后可调 subagent", (await b.handlers("tool_call")[0]({ toolName: "subagent", input: { agent: "scout", task: "t", async: true } }, b.ctx)) === undefined);
+  check("workflow-only 的派发工具在 selectedTools", opts.selectedTools.includes("subagent_workflow"), JSON.stringify(opts.selectedTools));
+  check("workflow-only 可派发（显式 async:true）", (await b.handlers("tool_call")[0]({ toolName: "subagent_workflow", input: { script: "...", async: true } }, b.ctx)) === undefined);
   clearDelegationEnv();
 }
 
@@ -599,10 +614,10 @@ function announcePermission(h: any, sessionId?: string) {
   clearDelegationEnv();
   const b = await boot();
   await orchestratorCommand(b)("strict", b.ctx);
-  check("先进入 strict", b.active().sort().join(",") === "ask_user_question,subagent", b.active().join(","));
+  check("先进入 strict", b.active().sort().join(",") === "ask_user_question,subagent,subagent_workflow", b.active().join(","));
   b.setBranch([]);
   for (const fn of b.handlers("session_tree")) await fn({}, b.ctx);
-  check("无状态分支重算为默认 delegate", b.active().includes("bg_wait") && !b.active().includes("bash"), b.active().join(","));
+  check("无状态分支重算为默认 delegate", b.active().includes("subagent_wait") && !b.active().includes("bash"), b.active().join(","));
   check("重算后 baseline 不被污染", b.active().length > 2);
 }
 
@@ -836,11 +851,11 @@ function announcePermission(h: any, sessionId?: string) {
   const s3 = makeCtx();
   s3.setBranch(b.entries.map((e: any) => ({ ...e })));
   for (const fn of h3.handlers("session_start")) await fn({ reason: "reload" }, s3.ctx);
-  check("reload 恢复 strict", h3.active().sort().join(",") === "ask_user_question,herdr_loop,rex_loop,subagent", h3.active().join(","));
+  check("reload 恢复 strict", h3.active().sort().join(",") === "ask_user_question,herdr_loop,rex_loop,subagent,subagent_workflow", h3.active().join(","));
   await orchestratorCommand(h3)("off", s3.ctx);
   check("命令可再 off", h3.active().includes("bash"), h3.active().join(","));
   await orchestratorCommand(h3)("strict", s3.ctx);
-  check("命令可再进 strict", h3.active().sort().join(",") === "ask_user_question,herdr_loop,rex_loop,subagent", h3.active().join(","));
+  check("命令可再进 strict", h3.active().sort().join(",") === "ask_user_question,herdr_loop,rex_loop,subagent,subagent_workflow", h3.active().join(","));
   await orchestratorCommand(h3)("off", s3.ctx);
   check(
     "二次 off 仍精确恢复",

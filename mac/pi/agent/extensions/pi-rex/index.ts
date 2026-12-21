@@ -10,14 +10,13 @@
  *   - Rex 与 Herdr 标记同时成立（双环境歧义）→ 直接返回：不注册工具、不注入规则、不执行 CLI；
  *     歧义由通用扩展在 /orchestrator status 里报出，选一侧环境后重开会话即可
  *
- * 另外在注册前做一次可跳过的临时补齐（`session-env.ts`）：Rex 终端给出 REX_BLOCK 却不给
- * REX_SESSION 时，用只读 `rex block inspect` 核实本 block 的 session 并写回本进程 env，
- * 供 pi-subagents 0.90.0 的 `machine: "local"` 解析。只改 env，不建窗格、不改 Rex 状态。
- * 上游修复后按 `session-env.ts` 末尾的撤除条件删除。
- *
- * 另挂一个 `tool_result` 钩子（`child-label.ts`）：本会话以 `machine: "local"` 启动原生子任务后，
- * 把上游默认的 `subagent-<run 尾 8 位>` tab 与同一 pane 的标签改成 `🐙sub <label>`。
- * 它只看结构化 launch 数据与放置 journal，不读 task 正文，不覆盖人工改名，不动主 tab。
+ * 另挂两个钩子：
+ *   - `tool_result`（`child-label.ts`）：本会话以 `machine: "local"` 启动原生子任务后，
+ *     把上游默认的 `subagent-<run 尾 8 位>` tab 与同一 pane 的标签改成 `🐙sub <label>`。
+ *     它只看结构化 launch 数据与放置 journal，不读 task 正文，不覆盖人工改名，不动主 tab。
+ *   - `tool_call`（同屏准入门）：subagent / subagent_workflow 入参带 `machine: "local"` 时，
+ *     要求本 tab 先 `rex_loop({action:"enable"})`（默认关闭，状态按 Rex session+window+主 block
+ *     与本 Pi session 复合绑定）；未启用就 block，普通后台派发不受影响。
  *
  * 本扩展与通用扩展（pi-orchestrator）、Herdr 后端扩展（pi-orchestrator-herdr）都不共享模块：
  * 三个目录可单独加载、单独删除。共享的只有字符串约定（工具名、`pi-orchestrator[...]` 规则前缀、
@@ -27,7 +26,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { applyRexChildLauncher } from "./child-launch.ts";
 import { REX_ROUTING_LINES, registerRex } from "./rex.ts";
-import { applyRexSession, shimDiagnostic } from "./session-env.ts";
 
 /** 规则行前缀：与通用扩展同名标记，key 不同，互不覆盖。 */
 const GUIDELINE_TAG = "pi-orchestrator";
@@ -67,11 +65,6 @@ export default function (pi: ExtensionAPI) {
   // 双环境歧义：两侧入口都不注册、不注入，避免两个后端争同一个派发口。
   if (isHerdrSession(env)) return;
 
-  // 临时补齐 REX_SESSION（幂等；失败只给一行诊断，不影响工具注册）。
-  const shim = applyRexSession(env);
-  const diagnostic = shimDiagnostic(shim);
-  if (diagnostic) process.stderr.write(`${diagnostic}\n`);
-
   // Rex 同屏原生子代理以 --auto-approve 启动：消除 ask 弹窗，deny 仍拒绝。
   // 只在 Rex 主会话设（早退条件已排除子代理/peer/桥子进程/Herdr/非 Rex）。
   // 普通后台子代理走 in-process SDK、Herdr 子代理由 herdr daemon 启动，均不经过
@@ -91,6 +84,13 @@ export default function (pi: ExtensionAPI) {
       // 命名只是可读性，任何异常都不影响原生放置、工具结果与后续控制。
     }
   });
+
+  // 同屏准入门（前置，不是事后 layout 才拒）：subagent / subagent_workflow 的入参带
+  // `machine: "local"` 时，要求本 tab 先 rex_loop({action:"enable"}）——默认拒绝，
+  // 错误里写明启用方法；普通后台派发（无 machine 或非 local）不经任何探测，直接放行；
+  // subagent_launch 是 workflow 内部审批接口（入参无 machine 字段），按现有审批逻辑，不在此拦。
+  // 状态由 runtime.guard 经 whoami 核验的 Rex session+window+主 block 与本 Pi session 复合绑定。
+  pi.on("tool_call", async (event, ctx) => runtime.guard(event.toolName, event.input, ctx));
 
   // 选路规则是本扩展自己的常量（不读技能文件、不调用任何脚本）。
   pi.on("before_agent_start", async (event, ctx) => {

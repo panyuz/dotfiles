@@ -10,15 +10,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  LABEL_TOOLS,
   SUB_PREFIX,
   childDisplayName,
   cleanBase,
-  collectRunIds,
+  collectChildRuns,
   createChildLabeler,
   isDefaultTabLabel,
   isLocalPlacement,
   isNativeBlockLabel,
   isTargetLabel,
+  upstreamDefaultTabTitle,
 } from "../../agent/extensions/pi-rex/child-label.ts";
 
 const SESSION = "session:01a1cf41-c9f5-7b17-8916-d696304e42b0";
@@ -65,10 +67,10 @@ function journalFor(runId, overrides = {}) {
  * 内存版 Rex：`rex session inspect` 的实况 + 固定 argv 记录。
  * `onRead(n)` 在第 n 次实况读取前调用，用来构造竞态（例如读到前把 pane 并进主 tab）。
  */
-function harness({ run = RUN, journal = journalFor(RUN), env = {}, onRead = null, execOverride = null } = {}) {
+function harness({ run = RUN, journal = journalFor(RUN), env = {}, onRead = null, execOverride = null, childTabLabel = null } = {}) {
   const calls = [];
   const mainWindow = window(MAIN_WIN, "main", [block(MAIN_BLOCK, "shell")]);
-  const childWindow = window(CHILD_WIN, defaultLabel(run), [block(CHILD_BLOCK)]);
+  const childWindow = window(CHILD_WIN, childTabLabel ?? defaultLabel(run), [block(CHILD_BLOCK)]);
   const windows = [mainWindow, childWindow];
   let reads = 0;
 
@@ -157,9 +159,45 @@ test("只对本机原生放置规划命名", () => {
   assert.equal(isLocalPlacement(undefined), false);
 });
 
-test("collectRunIds：只认结构化 runId / asyncId 与 results[]", () => {
-  assert.deepEqual([...collectRunIds({ runId: "r1", asyncId: "r2", results: [{ runId: "r3" }], text: "runId: r9" })], ["r1", "r2", "r3"]);
-  assert.deepEqual([...collectRunIds({ content: [{ type: "text", text: "runId: r9" }] })], []);
+test("collectChildRuns：只认结构化 runId / asyncId 与 results[]，并带每任务线索", () => {
+  const runs = collectChildRuns({ runId: "r1", asyncId: "r2", results: [{ runId: "r3", sessionName: "scout: 巡检" }], text: "runId: r9" });
+  assert.deepEqual([...runs.keys()], ["r1", "r2", "r3"]);
+  assert.deepEqual(runs.get("r3"), { sessionName: "scout: 巡检" });
+  assert.deepEqual(runs.get("r1"), {});
+  assert.deepEqual([...collectChildRuns({ content: [{ type: "text", text: "runId: r9" }] }).keys()], []);
+});
+
+test("collectChildRuns：workflow 聚合 fail-closed —— 顶层 runId 不收，只认 results[] 内已登记的子 run", () => {
+  // 异步 workflow 收据：results 为空 → 什么都不收（顶层 runId 是 workflow 自己的，无独立 pane）
+  assert.deepEqual([...collectChildRuns({ mode: "workflow", runId: "wf1", asyncId: "wf1", results: [] }).keys()], []);
+  // 前台 workflow 终态：只收 results[] 里的子 run，顶层 runId 不收
+  const final = collectChildRuns({
+    mode: "workflow",
+    runId: "wf-top",
+    results: [
+      { workflowKey: "a", agent: "scout", runId: "c1", sessionName: "scout: 检查 CI" },
+      { workflowKey: "b", agent: "worker", runId: "c2" },
+    ],
+  });
+  assert.deepEqual([...final.keys()].sort(), ["c1", "c2"]);
+  assert.equal(final.has("wf-top"), false);
+  assert.deepEqual(final.get("c1"), { agent: "scout", sessionName: "scout: 检查 CI" });
+  assert.deepEqual(final.get("c2"), { agent: "worker" });
+  // 非 workflow 聚合（single 收据 results 为空）仍收顶层 id
+  assert.deepEqual([...collectChildRuns({ mode: "single", runId: "r1", results: [] }).keys()], ["r1"]);
+});
+
+test("名字：per-task 线索优先级 —— results[].sessionName > 每任务 label > 入参 label > agent + run 尾", () => {
+  const tail = RUN.replace(/[^A-Za-z0-9]/gu, "").slice(-4);
+  assert.deepEqual(
+    childDisplayName({ label: "顶层" }, RUN, { sessionName: "scout: 检查 CI", label: "每任务" }),
+    { name: `${SUB_PREFIX} scout: 检查 CI`, source: "session" },
+  );
+  assert.deepEqual(childDisplayName({ label: "顶层" }, RUN, { label: "每任务" }), { name: `${SUB_PREFIX} 每任务`, source: "label" });
+  assert.deepEqual(childDisplayName({ label: "顶层" }, RUN, { agent: "worker" }), { name: `${SUB_PREFIX} worker ${tail}`, source: "agent" });
+  assert.deepEqual(childDisplayName({ label: "顶层" }, RUN, {}), { name: `${SUB_PREFIX} 顶层`, source: "label" });
+  // 线索里只有控制字符 / 空白时视同缺失，逐级退回
+  assert.deepEqual(childDisplayName({}, RUN, { sessionName: "\u0000" }).source, "run");
 });
 
 test("默认标签识别：上游默认 tab 名允许接管，人工名放过", () => {
@@ -168,6 +206,22 @@ test("默认标签识别：上游默认 tab 名允许接管，人工名放过", 
   assert.equal(isDefaultTabLabel("我的任务", RUN), false);
   assert.equal(isDefaultTabLabel(`${SUB_PREFIX} 巡检`, "subagent-1a2b3c4d"), false);
   assert.equal(isTargetLabel(NAME, NAME), true);
+});
+
+test("默认标签识别：上游 0.91 有 sessionName 时的标题 `<sessionName> · <尾 8>` 同样是默认值", () => {
+  // 无 sessionName 时，带标题的标签一律当人工改名（fail-closed）
+  assert.equal(isDefaultTabLabel(upstreamDefaultTabTitle("scout: 巡检", RUN), RUN), false);
+  // 同一来源的 sessionName 逐字一致才算默认
+  assert.equal(isDefaultTabLabel(upstreamDefaultTabTitle("scout: 巡检", RUN), RUN, "scout: 巡检"), true);
+  // 超 40 字符的上游截断（39 字符 + …）也能识别
+  const long = "很".repeat(50);
+  assert.equal(isDefaultTabLabel(upstreamDefaultTabTitle(long, RUN), RUN, long), true);
+  // 名字对不上 / 空白差异规一后不一致 → 人工改名，不接管
+  assert.equal(isDefaultTabLabel(upstreamDefaultTabTitle("scout: 巡检", RUN), RUN, "worker: 巡检"), false);
+  // 空 sessionName 时上游本身就退回旧默认 `subagent-<尾 8>`，仍是默认值
+  assert.equal(isDefaultTabLabel(upstreamDefaultTabTitle("", RUN), RUN, ""), true);
+  // 空白 / 控制字符规一与上游同规则
+  assert.equal(isDefaultTabLabel(upstreamDefaultTabTitle("a\t b", RUN), RUN, "a b"), true);
 });
 
 test("原生 pane 初始标签：只认 shell / flavor 尾段 / 上游 tab 同名", () => {
@@ -181,9 +235,10 @@ test("原生 pane 初始标签：只认 shell / flavor 尾段 / 上游 tab 同�
   assert.equal(isNativeBlockLabel("  ", FLAVOR, RUN), false);
 });
 
-test("schedule：只对 subagent/subagent_launch + machine local 生效", () => {
+test("schedule：只对 subagent/subagent_launch/subagent_workflow + machine local 生效", () => {
   const h = harness();
   const labeler = createChildLabeler(h.deps);
+  assert.deepEqual(LABEL_TOOLS, ["subagent", "subagent_launch", "subagent_workflow"]);
   assert.deepEqual(labeler.schedule("bash", { options: { machine: "local" } }, { runId: RUN }), []);
   assert.deepEqual(labeler.schedule("subagent", { options: { machine: "local" } }, {}), []);
   assert.deepEqual(labeler.schedule("subagent", { async: true }, { runId: RUN }), []);
@@ -191,6 +246,51 @@ test("schedule：只对 subagent/subagent_launch + machine local 生效", () => 
   assert.deepEqual(plans, [{ runId: RUN, name: NAME, source: "label" }]);
   labeler.schedule("subagent", { async: true, label: "巡检", options: { machine: "local" } }, { runId: RUN });
   assert.equal(labeler.pending(), 1);
+  labeler.stop();
+});
+
+test("schedule：workflow 聚合 fail-closed —— 只认 results[] 内的子 run，顶层 runId 不命名", () => {
+  let clock = 0;
+  const h = harness();
+  const labeler = createChildLabeler({ ...h.deps, now: () => clock, after: async (ms) => { clock += ms; } });
+  const topRunId = "wf-run-00000000";
+  // 顶层 runId 无 journal、也不该被命名；results[] 里的 RUN（有 journal）才规划命名
+  const plans = labeler.schedule(
+    "subagent_workflow",
+    { async: true, script: "...", options: { machine: "local" } },
+    {
+      mode: "workflow",
+      runId: topRunId,
+      results: [
+        { workflowKey: "a", agent: "scout", runId: "c1", sessionName: "scout: 检查 CI" },
+        { workflowKey: "b", agent: "worker", runId: RUN },
+      ],
+    },
+  );
+  // 顶层 runId 不进计划；已登记的子 run 才规划（c1/RUN 各自命名）
+  assert.deepEqual(plans.map((p) => p.runId).sort(), [RUN, "c1"]);
+  assert.equal(plans.every((p) => p.runId !== topRunId), true);
+  // 空 results 的 workflow 收据：什么都不规划，顶层 runId 绝不进等待队列；等待中的只有已登记的 c1/RUN
+  assert.deepEqual(labeler.schedule("subagent_workflow", { async: true, options: { machine: "local" } }, { mode: "workflow", runId: "wf2", results: [] }), []);
+  assert.equal(labeler.pending(), 2);
+  labeler.stop();
+});
+
+test("schedule：workflow 子 run 用结构化 sessionName 命名，tab 是上游标题格式时仍接管", async () => {
+  const h = harness({ childTabLabel: upstreamDefaultTabTitle("scout: 检查 CI", RUN) });
+  const labeler = createChildLabeler(h.deps);
+  const plans = labeler.schedule(
+    "subagent_workflow",
+    { async: true, options: { machine: "local" } },
+    { mode: "workflow", runId: "wf-run", results: [{ workflowKey: "a", runId: RUN, sessionName: "scout: 检查 CI" }] },
+  );
+  assert.deepEqual(plans, [{ runId: RUN, name: `${SUB_PREFIX} scout: 检查 CI`, source: "session" }]);
+  await labeler.drain();
+  // 上游默认标题 `<sessionName> · <尾 8>`（journal 是本 run）→ 接管改名；pane 标签 shell 也改
+  const outcome = labeler.outcomes().at(-1);
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
+  const renamed = h.calls.filter(([cmd, ...args]) => cmd === "rex" && (args[0] === "window" || args[0] === "block") && args[1] === "rename");
+  assert.equal(renamed.length, 2, JSON.stringify(h.calls));
   labeler.stop();
 });
 

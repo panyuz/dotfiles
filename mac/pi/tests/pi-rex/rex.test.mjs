@@ -213,8 +213,8 @@ function harness({ env = {}, identity = placedIdentity(), before = view(), after
   return { runtime, calls, ctx: ctx === undefined ? parentCtx() : ctx };
 }
 
-test("动作面：只剩 context/status/rename/layout，派发与跟进已从活跃入口摘除", () => {
-  assert.deepEqual([...ACTIONS], ["context", "status", "rename", "layout"]);
+test("动作面：context/status/rename/layout 加 enable/disable 准入，派发与跟进已从活跃入口摘除", () => {
+  assert.deepEqual([...ACTIONS], ["context", "status", "rename", "layout", "enable", "disable"]);
   assert.deepEqual([...SIDES], ["right", "left"]);
   const props = Object.keys(parameters.properties);
   assert.deepEqual(props.sort(), ["action", "name", "ratio", "run", "side"].sort());
@@ -709,9 +709,10 @@ test("registerRex：只注册一个工具，不再挂收尾提醒 handler", () =
   assert.deepEqual(events, []);
 });
 
-test("选路规则：默认后台、原生 machine local、interrupt/stop 区分、layout 边界", () => {
+test("选路规则：默认后台、同屏准入 enable、原生 machine local、interrupt/stop 区分、layout 边界", () => {
   const text = REX_ROUTING_LINES.join("\n");
   assert.match(text, /machine: 'local'/);
+  assert.match(text, /enable/);
   assert.match(text, /interrupt/);
   assert.match(text, /stop/);
   assert.match(text, /run id/);

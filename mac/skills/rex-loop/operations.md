@@ -16,7 +16,9 @@ bun ~/.pi/agent/skills/rex-loop/scripts/rex-layout.mjs --panes 4
 
 ## 2.1 原生可见代理
 
-仅供用户明确要求主代理管理可见任务时使用。先核对 Rex 坐标。通过 `subagent` 指定角色、目标、工作目录、简短 label、`async: true` 和 `options: { machine: "local" }`。工作目录必须存在。项目指定模型时按项目要求传入。原生放置负责新 tab、桥接和自动命名。保留手动命名，不改共享主 tab。
+仅供用户明确要求主代理管理可见任务时使用。同屏准入默认关闭：先调 `rex_loop({action:"enable"})` 开启**当前 tab**（成功回报“同屏已启用”；状态绑定当前 Rex session+window+主 block 与本 Pi 会话，每个 tab 单独启用，新 tab 默认关闭，`disable` 只关本 tab）。未启用时带 `options: { machine: "local" }` 的派发会在派发前被拒绝，不启动任何子代理。
+
+启用后先核对 Rex 坐标。通过 `subagent` 指定角色、目标、工作目录、简短 label、`async: true` 和 `options: { machine: "local" }`；workflow 用 `subagent_workflow` 的 `options.machine`。工作目录必须存在。项目指定模型时按项目要求传入。原生放置负责新 tab、桥接和自动命名。保留手动命名，不改共享主 tab。不用同屏时 `rex_loop({action:"disable"})` 关闭，回报“同屏已关闭”。
 
 只在用户明确要求并排时，用本会话原生启动返回的 run ID 调一次 `rex_loop({action:"layout",run:id})`。默认右侧 50%。不能用 block ID 或独立终端代替。放置失败就报告。布局失败保留原生 tab，不调用独立布局脚本兜底。
 

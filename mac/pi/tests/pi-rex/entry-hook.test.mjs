@@ -1,8 +1,9 @@
 // entry-hook.test.mjs — 入口接线（离线，不启动 Pi、不调 rex）
 // 运行：node --test mac/pi/tests/pi-rex/entry-hook.test.mjs
 //
-// 核对：Rex 环境只注册一个 rex_loop 工具 + 两个钩子（before_agent_start 注入选路规则、
-// tool_result 驱动子任务自动命名）；规则注入 5 行且幂等；非原生放置的 tool_result 不动。
+// 核对：Rex 环境只注册一个 rex_loop 工具 + 三个钩子（before_agent_start 注入选路规则、
+// tool_result 驱动子任务自动命名、tool_call 同屏准入门）；规则注入 5 行且幂等；非原生放置的 tool_result 不动。
+// （session-env 临时补齐已随 pi-subagents 0.91 上游支持 REX_BLOCK 撤除，不再有 shim 相关接线。）
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -16,7 +17,6 @@ function cleanEnv() {
   }
   process.env.REX_BLOCK = BLOCK;
   process.env.REX_SESSION = "session:01a1cf41-c9f5-7b17-8916-d696304e42b0";
-  process.env.PI_ORCHESTRATOR_REX_SESSION_SHIM = "off";
   return () => {
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
     Object.assign(process.env, saved);
@@ -45,10 +45,10 @@ async function loadEntry() {
   }
 }
 
-test("入口：只注册 rex_loop 与两个钩子，选路规则 5 行且幂等", async () => {
+test("入口：只注册 rex_loop 与三个钩子，选路规则 5 行且幂等", async () => {
   const { tools, events } = await loadEntry();
   assert.deepEqual(tools.map((t) => t.name), ["rex_loop"]);
-  assert.deepEqual(Object.keys(events).sort(), ["before_agent_start", "tool_result"]);
+  assert.deepEqual(Object.keys(events).sort(), ["before_agent_start", "tool_call", "tool_result"]);
 
   const lines = [];
   const event = { systemPromptOptions: { promptGuidelines: lines } };

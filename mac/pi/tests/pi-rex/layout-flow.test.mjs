@@ -429,3 +429,70 @@ test("program_status 不可读或运行中的终态 pane 不 close", async () =>
   assert.deepEqual(out.reclaim.kept.map((k) => k.reason).sort(), ["program:running", "program:running"]);
   assert.equal(leavesOf(h.windows.get(MAIN_WINDOW).tree).length, 4);
 });
+
+test("workflow fail-closed：容器 run 不进布局，results[] 里登记的子 run 才可布局", async () => {
+  const runs = [1, 2, 3].map(makeRun);
+  const container = makeRun(9);
+  // 容器 run 也给它 journal 与独立 tab：证明拒绝不是因为没有 journal，而是 fail-closed 不认容器 id
+  const h = harness({ runs: [...runs, container] });
+  const branch = [
+    {
+      type: "message",
+      id: "wf",
+      message: {
+        role: "toolResult",
+        toolCallId: "wf1",
+        toolName: "subagent_workflow",
+        isError: false,
+        content: [],
+        details: { mode: "workflow", runId: container.public, asyncId: container.public, results: [{ workflowKey: "a", agent: "scout", runId: runs[0].public }] },
+      },
+    },
+  ];
+  const ctx = { sessionManager: { getSessionId: () => SESSION_KEY, getBranch: () => branch } };
+  // 容器 run：journal 存在但不在父会话绑定的子 run 集合 → not-parent-run，不动任何 pane
+  const refused = await h.runtime.run({ action: "layout", run: container.public }, { ctx });
+  assert.equal(refused.ok, false, JSON.stringify(refused));
+  assert.equal(refused.code, "not-parent-run");
+  assert.equal(h.closeCalls.length, 0);
+  assert.equal(h.calls.some((c) => c[1] === "move"), false);
+  assert.equal(leavesOf(h.windows.get(MAIN_WINDOW).tree).join(), MAIN);
+  // results[] 里登记的子 run 正常进布局
+  const out = await h.runtime.run({ action: "layout", run: runs[0].public }, { ctx });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(leavesOf(h.windows.get(MAIN_WINDOW).tree).includes(runs[0].pane), true);
+  // 容器 pane 原样留在自己的 tab 里
+  assert.equal(leavesOf(h.windows.get(container.window).tree).join(), container.pane);
+});
+
+test("resume 换 pane：journal 重写到新 pane 后，layout 按新 pane 移动，不找旧 pane", async () => {
+  const runs = [1, 2, 3].map(makeRun);
+  const h = harness({ runs, runningRuns: new Set([1, 3]) });
+  await buildThree(h);
+  // run2 完成后用户 resume：上游关旧 pane（从主窗消失）、开新 tab，并把 journal 重写到新 pane
+  writeStatus(runs[1].public, "complete");
+  const resumed = makeRun(9);
+  h.place(resumed);
+  const identity = {
+    runId: runs[1].full,
+    machineId: "local",
+    target: "local",
+    session: SESSION,
+    workspaceId: SESSION,
+    tabId: resumed.window,
+    paneId: resumed.pane,
+    terminalId: resumed.pane,
+    agentName: `agent-${runs[1].index}`,
+    nativeSessionId: resumed.window.replace(/^window:/, ""),
+    cwd: "/tmp",
+    runtimeDir: "/tmp/rt",
+  };
+  writeFileSync(join(journalDir(TMP), `${runs[1].full}.json`), JSON.stringify({ version: 1, state: "ready", updatedAt: Date.now(), identity }));
+  h.windows.get(MAIN_WINDOW).tree = removeLeaf(h.windows.get(MAIN_WINDOW).tree, runs[1].pane);
+  const out = await h.runtime.run({ action: "layout", run: runs[1].public }, { ctx: parentCtx(runs) });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  const move = h.calls.filter((c) => c[1] === "move").at(-1);
+  assert.equal(move[2], resumed.pane, "移动的是 journal 重写后的新 pane");
+  assert.equal(leavesOf(h.windows.get(MAIN_WINDOW).tree).includes(resumed.pane), true);
+  assert.equal(leavesOf(h.windows.get(MAIN_WINDOW).tree).includes(runs[1].pane), false, "旧 pane 不再出现");
+});

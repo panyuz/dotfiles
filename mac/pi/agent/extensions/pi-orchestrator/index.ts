@@ -4,7 +4,7 @@
  * 三档模式：
  *   off       原样放行，不碰工具集
  *   delegate  主会话只留调度、提问、命名、控制类工具
- *   strict    更窄，只留派发（含 subagents_enable 加载器）与提问
+ *   strict    更窄，只留派发与提问
  *
  * 本扩展**不依赖任何 loop 后端**：只按工具名放行或拦截。loop 接口由两个独立扩展提供，
  * 可缺任一侧、也允许都不装：
@@ -30,8 +30,7 @@
  * 命令：/orchestrator status | off | delegate | strict
  */
 
-import { existsSync, lstatSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { lstatSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export type OrchestratorMode = "off" | "delegate" | "strict";
@@ -53,8 +52,7 @@ const EXECUTION_KEY = "execution";
 const EXECUTION_PERMISSION_LINE =
   "权限拒绝后先核对是否真的没执行；已知未执行且任务授权范围内有等价合规命令时，最多纠正一次，不改写复杂 shell。系统级安装、未知副作用或真实失败一律停报，不绕过权限。";
 
-/** pi-subagents 0.90 的派单入口：部分模型初始只有加载器，没有 subagent。 */
-const LOADER_TOOL = "subagents_enable";
+/** pi-subagents 0.91 已移除 0.90 的 `subagents_enable` 加载器：不再保留引用。 */
 const SUBAGENT_TOOL = "subagent";
 /**
  * pi-subagents 的 workflow 内部审批工具（`exposure: "deferred"`，不进模型工具列表）。
@@ -63,6 +61,12 @@ const SUBAGENT_TOOL = "subagent";
  * 它带 `async:false` 时仍由派发前的权限门拦（workflow 里那是父进程内的前台子会话）。
  */
 const SUBAGENT_LAUNCH_TOOL = "subagent_launch";
+/**
+ * workflow 脚本入口（0.90 起 `subagent` 顶层 `workflow`/`args` 字段已被上游拒绝，
+ * `core-tools.js` WORKFLOW_REFUSAL）：它自身是顶层派单，入参带同名顶层 `async`，
+ * 所以按顶层执行派发同规则门控；里面的每个子代理再经 `subagent_launch` 单独审批。
+ */
+const SUBAGENT_WORKFLOW_TOOL = "subagent_workflow";
 
 /**
  * pi-permission-system 的公共广播通道（包内 `PERMISSIONS_READY_CHANNEL`）。
@@ -117,24 +121,31 @@ const POLICY_LINES = [
   "Subagents execute only; they never dispatch or call loop tools.",
 ];
 
-/** delegate：派发 + 用户提问 + 会话命名 + 控制类（后台等待、监督通道）。 */
+/** delegate：派发 + 用户提问 + 会话命名 + 控制类（0.91 的 subagent_* 管理/控制工具、监督通道）。 */
 const DELEGATE_ALLOWED = new Set<string>([
   SUBAGENT_TOOL,
-  LOADER_TOOL,
+  SUBAGENT_WORKFLOW_TOOL,
   REX_TOOL,
   HERDR_TOOL,
-  "bg_wait",
+  // 0.91 把 0.90 `subagent` 的 action 拆成了独立工具；这些是管理/控制/查询面，
+  // 不启动执行进程，委派档放行（等价于 0.90 时代的 bg_wait / subagent_supervisor）。
+  "subagent_agents",
+  "subagent_status",
+  "subagent_steer",
+  "subagent_resume",
+  "subagent_stop",
+  "subagent_wait",
+  "subagent_reply",
   "contact_supervisor",
-  "subagent_supervisor",
   "ask_user_question",
   "rename_current_session",
 ]);
 
 /** strict：只留派发路径与用户提问。 */
-const STRICT_ALLOWED = new Set<string>([SUBAGENT_TOOL, LOADER_TOOL, REX_TOOL, HERDR_TOOL, "ask_user_question"]);
+const STRICT_ALLOWED = new Set<string>([SUBAGENT_TOOL, SUBAGENT_WORKFLOW_TOOL, REX_TOOL, HERDR_TOOL, "ask_user_question"]);
 
-/** peer 侧禁止的递归调度工具；执行类工具不受影响。 */
-const PEER_BLOCKED_TOOLS = new Set<string>([SUBAGENT_TOOL, LOADER_TOOL, ...LOOP_TOOLS]);
+/** peer 侧禁止的递归调度工具（含 workflow 脚本入口）；执行类工具不受影响。 */
+const PEER_BLOCKED_TOOLS = new Set<string>([SUBAGENT_TOOL, SUBAGENT_WORKFLOW_TOOL, ...LOOP_TOOLS]);
 
 /** 本机 hc 终端地址形式（只用于诊断双环境，不参与放行判断）。 */
 const LOCAL_ADDRESS = /^t[0-9a-z]+$/;
@@ -161,11 +172,12 @@ export function isInternalApprovalTool(name: string): boolean {
 
 /**
  * 该调用是否要启动一个子代理（管理/控制类 action 不是执行）。
- * pi-subagents 0.90 的派发入口是 `subagent` 顶层 `agent`/`task`/`workflow`；
- * `action` 只用于管理、控制、离线校验与查询，不启动子代理。
+ * pi-subagents 0.90 的顶层派发入口是 `subagent`（直接 / 并行 tasks）与 `subagent_workflow`
+ * （脚本；顶层 `subagent` 传 `workflow`/`args` 会被上游 WORKFLOW_REFUSAL 拒绝）；
+ * `subagent` 的 `action` 只用于管理、控制、离线校验与查询，不启动子代理。
  */
 export function isSubagentExecution(toolName: string, input: unknown): boolean {
-  if (toolName === SUBAGENT_LAUNCH_TOOL) return true;
+  if (toolName === SUBAGENT_LAUNCH_TOOL || toolName === SUBAGENT_WORKFLOW_TOOL) return true;
   if (toolName !== SUBAGENT_TOOL) return false;
   if (!input || typeof input !== "object") return false;
   const action = (input as Record<string, unknown>).action;
@@ -201,12 +213,13 @@ export type DispatchKind = "subagent" | "workflow-child" | "peer";
 
 /**
  * 这次调用会不会真的起一个执行进程：
- *   subagent        顶层派单（直接、并行、外置 workflow），`action` 非空是管理/控制/查询
+ *   subagent        顶层派单（直接、并行、`subagent_workflow` 脚本），`action` 非空是管理/控制/查询
  *   workflow-child  workflow 内部审批 `subagent_launch`，每起一个子代理过一次
  *   peer            herdr_loop 的 `dispatch`（以及仍带 dispatch 的旧 loop 工具），会起一个同屏 peer 进程
  */
 export function dispatchKind(toolName: string, input: unknown): DispatchKind | undefined {
   if (toolName === SUBAGENT_LAUNCH_TOOL) return "workflow-child";
+  if (toolName === SUBAGENT_WORKFLOW_TOOL) return "subagent";
   if (toolName === SUBAGENT_TOOL) return isSubagentExecution(toolName, input) ? "subagent" : undefined;
   if (!LOOP_TOOLS.includes(toolName)) return undefined;
   const action = input && typeof input === "object" ? (input as Record<string, unknown>).action : undefined;
@@ -276,22 +289,6 @@ function isRexSession(env: NodeJS.ProcessEnv = process.env): boolean {
 /** Herdr 环境标记：本机 hc 终端地址。 */
 function isHerdrSession(env: NodeJS.ProcessEnv = process.env): boolean {
   return LOCAL_ADDRESS.test(String(env.HC_TERMINAL_ID ?? "").trim());
-}
-
-/** 项目内判定（仅供诊断/说明，不再影响默认档位）。向上最多 3 层找 .git / .pi / AGENTS.md，止于 HOME。 */
-export function inProject(cwd: string): boolean {
-  const home = process.env.HOME;
-  let dir = resolve(cwd);
-  for (let i = 0; i < 4; i += 1) {
-    if (dir === home || dir === "/") return false;
-    if (existsSync(join(dir, ".git")) || existsSync(join(dir, ".pi")) || existsSync(join(dir, "AGENTS.md"))) {
-      return true;
-    }
-    const parent = dirname(dir);
-    if (parent === dir) return false;
-    dir = parent;
-  }
-  return false;
 }
 
 function normalizeMode(value: unknown): OrchestratorMode | undefined {
@@ -405,13 +402,13 @@ export default async function (pi: ExtensionAPI) {
   /** 启动后才注册的派发类工具：保持门控，不因启动快照缺它而永久降级。 */
   const lateDispatchTools = (): string[] => {
     const names = availableToolNames();
-    return [SUBAGENT_TOOL, LOADER_TOOL, ...LOOP_TOOLS].filter((name) => names.has(name) && lateRegistered(name));
+    return [SUBAGENT_TOOL, SUBAGENT_WORKFLOW_TOOL, ...LOOP_TOOLS].filter((name) => names.has(name) && lateRegistered(name));
   };
 
-  /** 真实可派发路径：可激活的 subagent / 加载器，或任一个已注册的 loop 工具。 */
+  /** 真实可派发路径：可激活的 subagent / workflow，或任一个已注册的 loop 工具。 */
   const hasDispatchPath = (): boolean => {
     if (!baselineTools) return false;
-    if (activatable(SUBAGENT_TOOL) || activatable(LOADER_TOOL)) return true;
+    if (activatable(SUBAGENT_TOOL) || activatable(SUBAGENT_WORKFLOW_TOOL)) return true;
     return presentLoopTools().length > 0;
   };
 
@@ -463,8 +460,8 @@ export default async function (pi: ExtensionAPI) {
           `无法证明 deny 规则会生效，因此拒绝本次执行派发（子代理、workflow 子代理与 peer dispatch 一律拒绝）。`;
     return (
       head +
-      `管理、控制、查询与恢复动作照常可用：subagent 的 action 调用、loop 的 context / status / rename / layout、` +
-      `bg_wait、contact_supervisor、subagents_enable。` +
+      `管理、控制、查询与恢复动作照常可用：subagent 的 action 调用、` +
+      `subagent_status / subagent_wait / subagent_stop 等控制工具、contact_supervisor。` +
       `恢复：确认 pi-permission-system 已安装并成功加载（/orchestrator status 的 permission: 应为 ready），然后 /reload 或新开会话；` +
       `状态行用 /orchestrator status 看 permission: 一项。` +
       `确实要本会话直接执行时由用户决定 /orchestrator off。`
@@ -594,7 +591,7 @@ export default async function (pi: ExtensionAPI) {
     setStatus(ctx);
     notifyOnce(
       ctx,
-      `pi-orchestrator: 当前没有可用的调度后端（${SUBAGENT_TOOL} / ${LOADER_TOOL} / ${LOOP_TOOLS.join(" / ")} 都未注册）。` +
+      `pi-orchestrator: 当前没有可用的调度后端（${[SUBAGENT_TOOL, SUBAGENT_WORKFLOW_TOOL, ...LOOP_TOOLS].join(" / ")} 都未注册）。` +
         `已暂停工具限制，档位 ${mode} 保持不变；` +
         `装好后端后执行 /orchestrator status 复查，或 /orchestrator off 彻底放行。`,
       "warning",
@@ -663,7 +660,7 @@ export default async function (pi: ExtensionAPI) {
   const describe = (ctx: ExtensionContext): string => {
     const names = availableToolNames();
     const { rex, herdr } = loopBackends();
-    const dispatch = [SUBAGENT_TOOL, LOADER_TOOL, ...LOOP_TOOLS].filter((name) => names.has(name));
+    const dispatch = [SUBAGENT_TOOL, SUBAGENT_WORKFLOW_TOOL, ...LOOP_TOOLS].filter((name) => names.has(name));
     return [
       `mode: ${mode}`,
       `gated: ${gated ? "yes" : degraded ? "no (降级)" : "no"}`,
@@ -727,8 +724,8 @@ export default async function (pi: ExtensionAPI) {
     const tail = parts.join("；");
     if (mode === "strict") {
       return (
-        `${GUIDELINE_TAG} strict：主会话只留派发类工具（${[SUBAGENT_TOOL, LOADER_TOOL, ...LOOP_TOOLS].join(" / ")}）与 ask_user_question，没有 read/bash。` +
-        `${tail}。只看到 ${LOADER_TOOL} 时先调它启用 ${SUBAGENT_TOOL}。`
+        `${GUIDELINE_TAG} strict：主会话只留派发类工具（${[SUBAGENT_TOOL, SUBAGENT_WORKFLOW_TOOL, ...LOOP_TOOLS].join(" / ")}）与 ask_user_question，没有 read/bash。` +
+        `${tail}。`
       );
     }
     return `${GUIDELINE_TAG} delegate：主会话只做路由、提问与验收，没有 read/bash。${tail}。`;

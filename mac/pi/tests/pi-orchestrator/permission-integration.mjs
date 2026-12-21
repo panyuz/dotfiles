@@ -89,8 +89,9 @@ const OFFLINE_TOOLS = [
   "read",
   "bash",
   "subagent",
-  "subagents_enable",
-  "bg_wait",
+  "subagent_workflow",
+  "subagent_status",
+  "subagent_wait",
   "contact_supervisor",
   "subagent_supervisor",
   "ask_user_question",
@@ -307,8 +308,11 @@ try {
       const out = await toolCall({ toolName: "subagent", input }, ctx);
       check(`absent：管理动作 ${input.action} 仍可用`, out === undefined, JSON.stringify(out));
     }
+    const control = await toolCall({ toolName: "subagent_status", input: {} }, ctx);
+    check("absent：管理/控制工具仍可用", control === undefined, JSON.stringify(control));
+    // 0.91 已移除加载器，也不再在白名单：无信号时同样被门控拦截。
     const loader = await toolCall({ toolName: "subagents_enable", input: {} }, ctx);
-    check("absent：加载器仍可用", loader === undefined, JSON.stringify(loader));
+    check("absent：已移除的加载器被拦", loader?.block === true, JSON.stringify(loader));
     clearExtensionCache();
   }
 

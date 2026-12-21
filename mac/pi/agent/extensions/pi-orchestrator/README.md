@@ -42,7 +42,7 @@ done
 ```
 /orchestrator            # 同 status
 /orchestrator delegate   # 主会话只留调度/提问/控制类工具
-/orchestrator strict     # 更窄：subagent、subagents_enable、两个 loop、ask_user_question
+/orchestrator strict     # 更窄：subagent、subagent_workflow、两个 loop、ask_user_question
 /orchestrator off        # 恢复进入前的工具集（快照回滚）
 ```
 
@@ -90,10 +90,10 @@ done
 1. `pi.setActiveTools()` 收缩声明集，模型看不到被禁工具
 2. `tool_call` fail-closed：未在白名单内一律 block，覆盖动态工具、`codemode`、MCP（`mcp__*`）、`tool_search`、`bash`、文件读写、联网工具
 
-`delegate` 白名单：`subagent`、`subagents_enable`、`rex_loop`、`herdr_loop`、`bg_wait`、`contact_supervisor`、`subagent_supervisor`、`ask_user_question`、`rename_current_session`。
-`strict` 白名单：`subagent`、`subagents_enable`、`rex_loop`、`herdr_loop`、`ask_user_question`。
+`delegate` 白名单：`subagent`、`subagent_workflow`、`rex_loop`、`herdr_loop`、控制类 `subagent_agents` / `subagent_status` / `subagent_steer` / `subagent_resume` / `subagent_stop` / `subagent_wait` / `subagent_reply`、`contact_supervisor`、`ask_user_question`、`rename_current_session`。pi-subagents 0.91 已移除 0.90 的 `subagents_enable` 加载器与 `bg_wait` / `subagent_supervisor`，控制面由独立 `subagent_*` 工具承接。
+`strict` 白名单：`subagent`、`subagent_workflow`、`rex_loop`、`herdr_loop`、`ask_user_question`。
 
-另：两档都允许 pi-subagents 的 workflow 内部审批工具 `subagent_launch` 进入 `tool_call`，再按下一节的权限门判定（只拦 `async:false` 的前台启动）。它是 `exposure: "deferred"` 工具，不在模型工具列表里；workflow 每启动一个子代理都要经它换批准，全部拦掉等于禁用所有 workflow。它不进白名单集合，所以不会出现在活动集、`selectedTools` 或状态行里，也不改变其它工具的拦截。
+另：两档都允许 pi-subagents 的 workflow 顶层入口 `subagent_workflow`（按顶层执行派发门控：需显式 `async:true`）与内部审批工具 `subagent_launch` 进入 `tool_call`，后者再按下一节的权限门判定（只拦 `async:false` 的前台启动）。`subagent_launch` 是 `exposure: "deferred"` 工具，不在模型工具列表里；workflow 每启动一个子代理都要经它换批准，全部拦掉等于禁用所有 workflow。它不进白名单集合，所以不会出现在活动集、`selectedTools` 或状态行里，也不改变其它工具的拦截。
 
 ### 派发前权限门（`tool_call`）
 
@@ -115,7 +115,7 @@ done
 
 workflow 子代理（`subagent_launch`）不同：它的参数由 workflow 脚本的子代理请求投影而来（`src/runs/foreground/subagent-executor.js:186-224` `workflowChildLaunchArgs`，只在 `typeof request.async === "boolean"` 时带 `async`）。`async:false` 在 workflow 里表示“排它地等这个子代理”，落地是父进程内的前台子会话，所以拦；省略 `async` 时 0.90 会补 `workflowAwaitAsync: true` 并走后台 runner（`prepareWorkflowLaunchParams`，同文件 `4702-4707`），父流程照样阻塞到它结束并收结果——这是 workflow 的正常路径，拦了等于禁 workflow，且会让模型去补 `async:true` 而误改语义。`subagent_launch` 本身只登记批准、不启动任何东西（`src/extension/subagent-launch-tool.js`）。
 
-不受影响：`action` 非空的管理/控制/查询/恢复调用、`subagents_enable`、`bg_wait`、`contact_supervisor`、`subagent_supervisor`，以及 loop 的 `context` / `status` / `followup` / `rename`。
+不受影响：`subagent` 的 `action` 非空管理/控制/查询/恢复调用、独立控制工具 `subagent_status` / `subagent_wait` / `subagent_stop` 等、`contact_supervisor`，以及 loop 的 `context` / `status` / `followup` / `rename`。
 
 Rex / Herdr 的 peer 通道不经过前台路径：两者都用固定 argv 启动完整 `pi`（Rex `DEFAULT_PI_ARGS` 含 `--auto-approve`、Herdr `dispatchPrefix` 的 `pi --auto-approve`），不带 `--no-extensions`，因此 peer 会加载环境扩展、`deny` 仍强制。这是按源码核对的结果，不是运行时探针。peer 进程自身若权限扩展没加载成功，本扩展不在 peer 内复验（见“已知边界”）。
 
@@ -127,7 +127,7 @@ Rex / Herdr 的 peer 通道不经过前台路径：两者都用固定 argv 启�
 
 前台子代理（`--no-extensions`）拿不到这条规则——它本来就被派发门拒绝，不进入正常路径。
 
-`subagents_enable` 是 pi-subagents 0.90 的加载器：部分模型开局只有它，没有 `subagent`。两种模式都放行，模型调它启用 `subagent` 后即可派单；`before_agent_start` 每轮把活动集与 `selectedTools` 拉回白名单，只在真的漂移时才写。
+pi-subagents 0.91 已移除 0.90 的 `subagents_enable` 加载器，本扩展不再保留它的引用；workflow 脚本入口是 `subagent_workflow`。
 
 白名单按**工具名**放行，不看后端：`rex_loop` 在非 Rex 环境只是未注册，不是特例。
 
@@ -155,7 +155,7 @@ pi-subagents 原生接受 `label`（1–80 字符；`src/extension/schemas.js:27
 
 ## 防锁死（降级，不覆盖用户选择）
 
-每轮检查真实可派发路径：`subagent` / `subagents_enable`（已注册才算），加上**已注册**的 `rex_loop` / `herdr_loop`。
+每轮检查真实可派发路径：`subagent` / `subagent_workflow`（已注册才算），加上**已注册**的 `rex_loop` / `herdr_loop`。
 
 一个都没有时：**暂停**工具限制并把已收紧的工具还原，档位保持用户选择，不持久化成 `off`；状态显示 `(降级)`，`/orchestrator status` 说明缺什么后端。后端晚于 `session_start` 才注册也算可用（`activatable` 认启动后新注册的派发工具），下一轮 `before_agent_start` 自动恢复限制；`off` 归还启动原集合与观察到的活动工具，不复活 `--tools` / `--exclude-tools` 禁用的工具。
 
@@ -173,9 +173,7 @@ pi-subagents 原生接受 `label`（1–80 字符；`src/extension/schemas.js:27
 
 tab 与 pane **两侧独立判定与保留**（`child-label.ts:decideTab/decidePane`）：各侧只在仍是原生初始值（tab 默认名；pane 为上机实测均为 `shell` 的初始标签）且实况匹配时才改，用户手改过的侧不动，主 tab 永不改名；改名后按 block id 复查，被覆盖或中途 move 进主 tab 报 `label-unverified` / `manual-rename`，不重试。具体命名规则不在本文复述，以 [`rex-loop` 操作细节](../../../../skills/rex-loop/operations.md) 第 2.1 节为准。
 
-`session-env.ts`（临时补齐，上游修复后删）：Rex 1.0.2 终端在本机给 `REX_BLOCK` + `REX_SERVER` 却不给 `REX_SESSION`，而 pi-subagents 0.90.0 的 `machine: "local"` 只认 `REX_SESSION`（`src/runs/shared/herdr-machine.js:252`，`async:true` 同路径 `src/runs/background/async-execution.js:877`）。入口在注册前做一次补齐：只在主 Pi（`PI_SUBAGENT_CHILD` / `PI_ORCHESTRATOR_CHILD` / `PI_ASYNC_NATIVE_RUNNER` / `PI_LOOP_ROLE=peer` 全部跳过）、非 Herdr pane（`HERDR_ENV=1` + `HERDR_PANE_ID`）、`REX_BLOCK` 是完整 block ID 且 `REX_SESSION` 为空时，跑一次只读 `rex --autostart=false [-S <REX_SERVER>] block inspect <REX_BLOCK> --json`（3s 超时，本机约 40ms），核对返回的 `session_id` / `block_id` / `window_id` 完整且一致后只写 `process.env.REX_SESSION`。不覆盖已有值、不建窗格、不启服务器；失败只写一行 stderr 诊断（`[pi-orchestrator-rex] 未补 REX_SESSION（<code>）：…`），不带 argv 与 block ID。幂等：成功后再进（含 `/reload`）因 `REX_SESSION` 已存在而跳过。回滚开关 `PI_ORCHESTRATOR_REX_SESSION_SHIM=off`，不必改代码。
-
-上限与依赖（不代替上游校验）：补齐只是让上游能解析到本会话；pi-subagents 随后自己 `rex session inspect` 核对 `session_id`，核对不过就在建窗前失败。原生放置的已知限制见“已知边界”。
+`REX_SESSION` 补齐已删除：pi-subagents 0.91 起原生支持 Rex 终端只给 `REX_BLOCK`（+ `REX_SERVER`）的场景（`src/runs/shared/herdr-machine.js` 直接接受 `REX_BLOCK`，`resolveRexLocalPlacement` 自己核实 session），无需入口补写环境变量。旧回滚开关 `PI_ORCHESTRATOR_REX_SESSION_SHIM` 一并失效。
 
 「已删除的自建派发、回执与工作 tab 脚本」：`rex-dispatch.mjs`、`rex-worktab.mjs`、`rex-layout.mjs`、`rex-repair.mjs`、`rex-report.mjs`、`receipt-check.mjs`、`receipt-protocol.mjs`、`wait-report.mjs` 及其测试均已删除（无活跃引用），`scripts/` 只留 `rex-context.mjs`。没有可回退的自建派发路径。
 
@@ -216,7 +214,6 @@ tab 与 pane **两侧独立判定与保留**（`child-label.ts:decideTab/decideP
 | `pi-orchestrator-rex/rex.test.mjs` | Rex 后端 25 项（入口零副作用、固定 argv、layout 两层归属、rename 目标固定、歧义执行端拦截、选路规则压缩形） |
 | `pi-orchestrator-rex/child-label.test.mjs` | 原生子任务自动命名 26 项（label 优先与无 label 回退、不泄 task 原文、只对 `machine:"local"` 生效、多任务、手改 tab / 手改 pane / 两侧手改、未知 pane 标签不覆盖、layout 先并进共享主 tab、被移到其它 tab、错绑、peer / 双环境、journal 未就绪的有界等待、改名失败与复查不一致、改名途中被 move 的竞态） |
 | `pi-orchestrator-rex/entry-hook.test.mjs` | 入口接线 3 项（只注册一个工具 + 两个钩子、选路规则 4 行幂等、非 Rex 环境零副作用、`tool_result` 对后台派发不动） |
-| `pi-orchestrator-rex/rex-session-env.test.mjs` | `REX_SESSION` 临时补齐 18 项（门控：子代理/后台 runner/peer/Herdr pane/无 Rex/已有值/开关；失败：block 与 session 不匹配、窗口非法、退出码 3·4、超时、无 CLI、非 JSON；幂等；固定只读 argv；诊断不带 argv；真实 rex 只读核实 + 子进程继承） |
 | `pi-orchestrator-herdr/herdr.test.mjs` | Herdr 后端 44 项（坐标核验、固定 argv、任意可读 taskDir、只登记本次 peer、rename 与共享 tab 命名、规则段与 agent dir 解析、歧义执行端拦截、与 Rex 双向无依赖） |
 | `pi-subagents/agent-config.mjs` | 三角色配置 5 项：用 pi-subagents 自己的 `discoverAgents` 解析真实用户配置，核对角色发现无诊断、`agentOverrides` 只用受支持字段、scout/worker 提示被覆盖且短于内置（scout 以只读工具边界代替过期比例门槛）、各角色职责写进提示、白名单不含递归派发工具 |
 
@@ -228,8 +225,7 @@ bun mac/pi/tests/pi-orchestrator/permission-integration.mjs
 bun mac/pi/tests/pi-orchestrator/permission-probe.mjs
 node --test mac/pi/tests/pi-orchestrator-rex/rex.test.mjs \
               mac/pi/tests/pi-orchestrator-rex/child-label.test.mjs \
-              mac/pi/tests/pi-orchestrator-rex/entry-hook.test.mjs \
-              mac/pi/tests/pi-orchestrator-rex/rex-session-env.test.mjs
+              mac/pi/tests/pi-orchestrator-rex/entry-hook.test.mjs
 node --test mac/pi/tests/pi-orchestrator-herdr/herdr.test.mjs
 node --test mac/pi/tests/pi-subagents/agent-config.mjs
 ```
