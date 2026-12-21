@@ -121,10 +121,43 @@ function parentCtx({ runs = [PUBLIC_RUN], toolName = "subagent", sessionId = PAR
   };
 }
 
+/**
+ * 带真实 launch 证据的父会话记录：assistant 结构化 toolCall（入参含 options.machine）
+ * + 配对 toolCallId 的 subagent toolResult（details.runId）。用于 journal 短重试门槛：
+ * `readParentBinding` 从 toolCall arguments 判 machine:local，从 toolResult details 取 run id。
+ */
+function launchingCtx({ run = PUBLIC_RUN, machine = "local", callId = "c1", toolName = "subagent" } = {}) {
+  const arguments_ = machine === null ? { async: true } : { async: true, options: { machine } };
+  return {
+    sessionManager: {
+      getSessionId: () => PARENT_SESSION,
+      getBranch: () => [
+        {
+          type: "message",
+          id: "a1",
+          message: { role: "assistant", content: [{ type: "toolCall", id: callId, name: toolName, arguments: arguments_ }] },
+        },
+        {
+          type: "message",
+          id: "e2",
+          message: {
+            role: "toolResult",
+            toolCallId: callId,
+            toolName,
+            isError: false,
+            content: [],
+            details: { mode: "single", runId: run, asyncId: run, results: [{ runId: run }] },
+          },
+        },
+      ],
+    },
+  };
+}
+
 /** 固定 mock：按 argv 认命令，返回预设 JSON；记录每次调用供断言。 */
-function harness({ env = {}, identity = placedIdentity(), before = view(), after = view(), app = "pi", state = "idle", ctx } = {}) {
+function harness({ env = {}, identity = placedIdentity(), before = view(), after = view(), app = "pi", state = "idle", ctx, journal = true, journalWait, agentDir = TMP } = {}) {
   const calls = [];
-  writeJournal(RUN, identity);
+  if (journal) writeJournal(RUN, identity, agentDir);
   const exec = async (cmd, args) => {
     calls.push([cmd, ...args]);
     const script = args[0] ?? "";
@@ -174,7 +207,8 @@ function harness({ env = {}, identity = placedIdentity(), before = view(), after
     exec,
     env: { REX_BLOCK: BLOCK, ...env },
     scriptDir: "/scripts",
-    agentDir: TMP,
+    agentDir,
+    journalWait,
   });
   return { runtime, calls, ctx: ctx === undefined ? parentCtx() : ctx };
 }
@@ -196,7 +230,7 @@ test("校验函数：run id、比例、方向、tab 名", () => {
   for (const bad of ["", "..", "../x", "a/b", "run with space", "-abc", "短"]) {
     assert.throws(() => checkRunId(bad));
   }
-  assert.equal(checkRatio(undefined), 50);
+  assert.equal(checkRatio(undefined), 60); // 默认 60 = 主 40%（见 rex-geometry.mjs 的 CHILD_SHARE_PCT）
   assert.equal(checkRatio("30"), 30);
   for (const bad of [0, 100, 1.5, "x"]) assert.throws(() => checkRatio(bad));
   assert.equal(checkSide(undefined), "right");
@@ -323,6 +357,122 @@ test("layout：未登记的 run 拒绝，且不执行 move", async () => {
   const out = await runtime.run({ action: "layout", run: "00000000-0000-0000-0000-000000000000_x" }, { ctx });
   assert.equal(out.ok, false);
   assert.equal(out.code, "unregistered-run");
+  assert.equal(calls.some((c) => c[1] === "move"), false);
+});
+
+test("readParentBinding：localRuns 只收 machine:local 的结构化 toolCall", () => {
+  const local = readParentBinding(launchingCtx());
+  assert.equal(local.ok, true);
+  assert.equal(local.runs.has(PUBLIC_RUN), true);
+  assert.equal(local.localRuns.has(PUBLIC_RUN), true);
+
+  const remote = readParentBinding(launchingCtx({ machine: "herdr-box" }));
+  assert.equal(remote.ok, true);
+  assert.equal(remote.runs.has(PUBLIC_RUN), true);
+  assert.equal(remote.localRuns.has(PUBLIC_RUN), false);
+
+  // 没有配对的 assistant toolCall：不算 local（fail closed）
+  assert.equal(readParentBinding(parentCtx()).localRuns.size, 0);
+});
+
+test("layout：journal 立即存在时不等待、不重试", async () => {
+  const sleeps = [];
+  const { runtime, ctx } = harness({ after: RECTIFIED, journalWait: { sleep: async (ms) => sleeps.push(ms) } });
+  const out = await runtime.run({ action: "layout", run: PUBLIC_RUN }, { ctx });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.deepEqual(sleeps, []);
+});
+
+test("layout：journal 第一次缺失后出现——有限短重试后继续双重归属检查", async () => {
+  const sleeps = [];
+  const dir = mkdtempSync(join(TMP, "jr1-"));
+  const { runtime, calls } = harness({
+    after: RECTIFIED,
+    journal: false,
+    agentDir: dir,
+    journalWait: {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        writeJournal(RUN, placedIdentity(), dir); // 模拟上游在等待期间把 journal 写盘
+      },
+    },
+  });
+  const out = await runtime.run({ action: "layout", run: PUBLIC_RUN }, { ctx: launchingCtx() });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(out.child_block, CHILD_BLOCK);
+  assert.deepEqual(sleeps, [500]); // 第一次重读即命中，固定短间隔
+  assert.equal(calls.filter((c) => c[1] === "move").length, 1);
+});
+
+test("layout：用完整日志名请求时同样能等到 journal 出现", async () => {
+  const sleeps = [];
+  const dir = mkdtempSync(join(TMP, "jr2-"));
+  const { runtime } = harness({
+    after: RECTIFIED,
+    journal: false,
+    agentDir: dir,
+    journalWait: {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        writeJournal(RUN, placedIdentity(), dir);
+      },
+    },
+  });
+  const out = await runtime.run({ action: "layout", run: RUN }, { ctx: launchingCtx() });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.deepEqual(sleeps, [500]);
+});
+
+test("layout：journal 始终缺失——最多 4 次、总等待约 2 秒，原样报 unregistered-run", async () => {
+  const sleeps = [];
+  const { runtime, calls } = harness({
+    journal: false,
+    agentDir: mkdtempSync(join(TMP, "jr3-")),
+    journalWait: { sleep: async (ms) => sleeps.push(ms) },
+  });
+  const out = await runtime.run({ action: "layout", run: PUBLIC_RUN }, { ctx: launchingCtx() });
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "unregistered-run");
+  assert.deepEqual(sleeps, [500, 500, 500, 500]); // 4 次 × 500ms ≈ 2s，到点就停
+  assert.equal(calls.some((c) => c[1] === "move"), false);
+});
+
+test("layout：foreign run（非本会话启动 / 非 machine:local）不重试", async () => {
+  const neverSleep = async () => {
+    throw new Error("foreign run 不应等待");
+  };
+  // run 不在父会话记录里
+  const noBind = harness({ journal: false, agentDir: mkdtempSync(join(TMP, "jr4-")), journalWait: { sleep: neverSleep } });
+  const r1 = await noBind.runtime.run(
+    { action: "layout", run: PUBLIC_RUN },
+    { ctx: parentCtx({ runs: ["0bb0558e-dd08-4749-b3bf-49793fceaf86"] }) },
+  );
+  assert.equal(r1.ok, false);
+  assert.equal(r1.code, "unregistered-run");
+
+  // run 在父会话记录里，但不是 machine:local 启动
+  const notLocal = harness({ journal: false, agentDir: mkdtempSync(join(TMP, "jr5-")), journalWait: { sleep: neverSleep } });
+  const r2 = await notLocal.runtime.run({ action: "layout", run: PUBLIC_RUN }, { ctx: launchingCtx({ machine: "herdr-box" }) });
+  assert.equal(r2.ok, false);
+  assert.equal(r2.code, "unregistered-run");
+
+  // 父绑定不可核验（无 ctx）：不重试
+  const unbound = harness({ journal: false, agentDir: mkdtempSync(join(TMP, "jr6-")), journalWait: { sleep: neverSleep } });
+  const r3 = await unbound.runtime.run({ action: "layout", run: PUBLIC_RUN });
+  assert.equal(r3.ok, false);
+  assert.equal(r3.code, "unregistered-run");
+});
+
+test("layout：ownership-mismatch 仍拒绝（journal 已存在、父绑定 local 也一样）", async () => {
+  const sleeps = [];
+  const { runtime, calls } = harness({
+    before: view({ childWindow: "window:01a2ffff-0000-7000-8000-000000000003" }),
+    journalWait: { sleep: async (ms) => sleeps.push(ms) },
+  });
+  const out = await runtime.run({ action: "layout", run: PUBLIC_RUN }, { ctx: launchingCtx() });
+  assert.equal(out.ok, false);
+  assert.equal(out.code, "ownership-mismatch");
+  assert.deepEqual(sleeps, []); // journal 已在，不进入等待路径
   assert.equal(calls.some((c) => c[1] === "move"), false);
 });
 

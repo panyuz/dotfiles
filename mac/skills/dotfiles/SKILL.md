@@ -19,20 +19,13 @@ dotfiles/
 │   ├── starship/starship.toml # 提示符主题（symlink 到 ~/.config/starship.toml，gruvbox-rainbow 预设）
 │   ├── pi/agent/AGENTS.md    # pi 全局指令（symlink 到 ~/.pi/agent/AGENTS.md）
 │   ├── antigravity/AGENTS.md # agy 全局指令（symlink 到 ~/.gemini/AGENTS.md 与 ~/.gemini/config/AGENTS.md）
-│   ├── skills/<name>/        # 全局 skill 真源（目录级 symlink → ~/.pi/agent/skills/ 与 ~/.gemini/antigravity-cli/skills/）
-│   └── omp/                  # ⚠️ omp 已弃用（2026-09-18），保留仅作历史参考
-│       ├── agent/APPEND_SYSTEM.md  # omp 系统提示（曾 symlink 到 ~/.omp/agent/）
-│       ├── agent/extensions/       # omp 用户级 extension 真源
-│       └── search-skills-deploy.md # 联网搜索 skill（anysearch/byted-web-search）部署参考
+│   └── skills/<name>/        # 全局 skill 真源（目录级 symlink → ~/.pi/agent/skills/ 与 ~/.gemini/antigravity-cli/skills/）
 ├── win/                       # Windows 占位（install.ps1）
 ├── shared/                    # 跨平台配置占位
 ├── install.sh                 # macOS 部署（幂等 symlink + 备份冲突 + 自动循环链接 skills）
 ├── install.ps1                # Windows 部署骨架
 └── .gitignore                 # 排除 *.log/*.sock/session.json/release-notes.json/.plugins.lock/**/models.yml
 ```
-
-> **2026-09-18 变更**：全局 skill 真源由 `mac/omp/skills/` 迁到 **`mac/skills/`**（名实相符：herdr-dispatch、dotfiles 都不属于 omp），
-> 部署方式从「omp 真源 + pi 实体副本」改为 **单一真源 + symlink 双端**；omp 已弃用，install.sh 不再纳管 `~/.omp/*`。
 
 > **2026-11-04 变更**：新增 Antigravity 全局指令真源 `mac/antigravity/AGENTS.md`，参考 Pi 全局指令并对齐 agy 原生工具栈与响应式子代理机制，通过 `install.sh` 分别 symlink 至 `~/.gemini/AGENTS.md`（CLI 发现）与 `~/.gemini/config/AGENTS.md`（IDE 发现）。
 
@@ -47,25 +40,20 @@ dotfiles/
 > **2026-10-16 变更**：纳入两个 shell 侧文件：`mac/zsh/zshrc`（≈ 原来的 `~/.zshrc` 全文：别名、eza 颜色、starship init、herdr 标题钩子）与 `mac/starship/starship.toml`（starship 官方 gruvbox-rainbow 预设）。
 > **注意：`~/.zshrc` 从此是 symlink**——改 shell 配置要改仓库里的 `mac/zsh/zshrc`，改完新开 shell 生效。当时同时把 Ghostty/herdr 主题从 Rose Pine 换成 Catppuccin Mocha（复刻参考图）。
 
-> **2026-08-21 规则**：omp 等 agent 仅纳管**文本文件**（mcp/skills/append/prompt）；
-> `config.yml`、`models.yml` 等本机自维护（真身在 `~/.omp/agent/`，不入库）。
-
 ## 关键机制（源码核实的硬事实）
 
 - **pi 用户级 skill 扫描目录 = `~/.pi/agent/skills/`**（`settings.json` 未声明 `skills` 数组，纯自动扫描）。symlink 目录被支持（现役 `dotfiles` 即为 symlink；已退役的 skill 源码不参与部署）。
 - **skill 发现是自动目录扫描**：放对目录即自动注册，无需任何声明/注册。
 - **pi 加载时机 = 会话启动**：新增/修改 skill 后需**重启 pi 会话**才生效（当前会话有启动时缓存）。
 - **`disable-model-invocation: true`**（pi frontmatter 字段）：该 skill 不进系统提示，模型看不见、只能用户 `/skill:<name>` 手动调——用于「必须用户明确点名才用」的 skill（历史上用过：herdr skill；2026-10-12 已停用）。
-- pi 忽略未知 frontmatter 字段（如旧 omp 的 `hide: true`），校验宽松；`name` 不要求与目录同名，便于共享目录。
+- pi 忽略未知 frontmatter 字段，校验宽松；`name` 不要求与目录同名，便于共享目录。
 - **agy（Antigravity CLI）全局 skill 目录 = `~/.gemini/antigravity-cli/skills/`**（官方文档核实 2026-09-18；不是 `~/.gemini/config/skills/`——那是 Antigravity 2.0 / IDE 的位，且只认绝对路径、不认 `~`）。symlink 目录被跟随；用 `agy -p "/skills"` 可列出实际生效清单（比问模型可靠——模型可能漏报）。
 - **agy 只识 name/description**（官方仅这两个字段）：pi 的 `disable-model-invocation` 在 agy 侧无效，所以非手动类 skill 靠 description 写清触发条件来自律。
-- omp 已弃用（2026-09-18）：`~/.omp/agent/*` 不再随 install.sh 更新；`mac/omp/` 目录仅留历史参考与搜索 skill 部署笔记。
 - herdr 的 `plugins.json` 是插件管理器回写状态文件（含本机绝对路径）——**不纳管**，留在 `~/.config/herdr/plugins.json` 本机自维护。
-- `~/.omp/agent/config.yml`、`~/.omp/agent/models.yml` 本机自维护（可能含密钥/本机偏好）——**不入库**。
 
 ## 日常操作
 
-### 1. 修改现有配置（ghostty/herdr/omp 或任意 skill）
+### 1. 修改现有配置（ghostty/herdr 或任意 skill）
 
 编辑 symlink 指向的文件即编辑真源（`~/.config/ghostty/config` ≡ `dotfiles/mac/ghostty/config`）。改完同步：
 
@@ -99,7 +87,6 @@ agy 侧：`readlink ~/.gemini/antigravity-cli/skills/<name>` + `agy -p "/skills"
 
 ```bash
 git clone git@github.com:panyuz/dotfiles.git && cd dotfiles && ./install.sh
-# 然后手动补：~/.omp/agent/config.yml、models.yml 等本机文件（从旧机拷贝）
 # herdr 插件需重新安装（plugins.json 本机自维护）
 ```
 

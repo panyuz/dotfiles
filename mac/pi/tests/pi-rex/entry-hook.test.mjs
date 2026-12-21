@@ -2,7 +2,7 @@
 // 运行：node --test mac/pi/tests/pi-rex/entry-hook.test.mjs
 //
 // 核对：Rex 环境只注册一个 rex_loop 工具 + 两个钩子（before_agent_start 注入选路规则、
-// tool_result 驱动子任务自动命名）；规则注入 4 行且幂等；非原生放置的 tool_result 不动。
+// tool_result 驱动子任务自动命名）；规则注入 5 行且幂等；非原生放置的 tool_result 不动。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -45,7 +45,7 @@ async function loadEntry() {
   }
 }
 
-test("入口：只注册 rex_loop 与两个钩子，选路规则 4 行且幂等", async () => {
+test("入口：只注册 rex_loop 与两个钩子，选路规则 5 行且幂等", async () => {
   const { tools, events } = await loadEntry();
   assert.deepEqual(tools.map((t) => t.name), ["rex_loop"]);
   assert.deepEqual(Object.keys(events).sort(), ["before_agent_start", "tool_result"]);
@@ -53,13 +53,13 @@ test("入口：只注册 rex_loop 与两个钩子，选路规则 4 行且幂等"
   const lines = [];
   const event = { systemPromptOptions: { promptGuidelines: lines } };
   await events.before_agent_start[0](event, { mode: "interactive" });
-  assert.equal(lines.length, 4);
+  assert.equal(lines.length, 5);
   assert.equal(lines.every((line) => line.startsWith("pi-orchestrator[rex-routing] ")), true);
   assert.equal(lines.every((line) => line.length <= 200), true);
 
   // 重复调用不重复注入
   await events.before_agent_start[0](event, { mode: "interactive" });
-  assert.equal(lines.length, 4);
+  assert.equal(lines.length, 5);
 });
 
 test("入口：非 Rex 环境与子代理进程零副作用", async () => {

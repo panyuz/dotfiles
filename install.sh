@@ -15,7 +15,7 @@ link() { # link <repo内真源> <目标路径>
   echo "✅ $dst -> $src"
 }
 
-# ghostty / herdr / omp agent 配置（文件级 symlink）
+# ghostty / herdr 配置（文件级 symlink）
 link "$DOTFILES/mac/ghostty/config"          "$HOME/.config/ghostty/config"
 link "$DOTFILES/mac/herdr/config.toml"       "$HOME/.config/herdr/config.toml"
 
@@ -67,20 +67,10 @@ if [ -L "$old_guard" ] && [ "$(readlink "$old_guard")" = "$DOTFILES/mac/pi/agent
   rm "$old_guard"
 fi
 
-# ⚠️ omp 已弃用（2026-09-18 确认）：以下两条 ~/.omp 链接保留仅为历史兼容，不再新增/维护
-link "$DOTFILES/mac/omp/agent/APPEND_SYSTEM.md" "$HOME/.omp/agent/APPEND_SYSTEM.md"
-# omp 用户级 extension：循环 link（guard-system-install 等全局拦截扩展）
-for ext_file in "$DOTFILES"/mac/omp/agent/extensions/*.ts; do
-  [ -e "$ext_file" ] || continue
-  link "$ext_file" "$HOME/.omp/agent/extensions/$(basename "$ext_file")"
-done
-# omp config.yml 真身在 ~/.omp/agent/config.yml（本机自维护，不入库，2026-08-21 起）
-
 # 全局 skill（mac/skills/ 共享真源）：目录级 symlink 自动循环，新增 skill 零配置
 # 目标 1：pi 用户级 ~/.pi/agent/skills/（settings.json 未声明 skills，纯自动扫描）
 # 目标 2：agy 用户级 ~/.gemini/antigravity-cli/skills/（Antigravity CLI 官方全局位，symlink 被跟随；
 #         agy 2.0/IDE 的位不同 = ~/.gemini/config/skills/，只认绝对路径，需要时另加）
-# omp 的 ~/.omp/agent/skills/ 已不再纳管（2026-09-18；omp 弃用）
 for skill_dir in "$DOTFILES"/mac/skills/*/; do
   [ -d "$skill_dir" ] || continue
   name="$(basename "$skill_dir")"
@@ -107,10 +97,5 @@ if [ -d "$HOME/.agents/skills/rex" ] && [ -d "$HOME/.gemini/antigravity-cli" ]; 
 fi
 
 # herdr plugins.json：不纳管（插件管理器回写的状态文件，本机自维护）
-
-# omp models.yml：含密钥，真身本机自维护，永不入库（模板已移除 2026-08-21）
-if [ -L "$HOME/.omp/agent/models.yml" ] && [ ! -e "$HOME/.omp/agent/models.yml" ]; then
-  rm "$HOME/.omp/agent/models.yml"
-fi
 
 echo "🎉 dotfiles 部署完成"

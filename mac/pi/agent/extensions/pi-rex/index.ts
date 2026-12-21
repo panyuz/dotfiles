@@ -25,6 +25,7 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { applyRexChildLauncher } from "./child-launch.ts";
 import { REX_ROUTING_LINES, registerRex } from "./rex.ts";
 import { applyRexSession, shimDiagnostic } from "./session-env.ts";
 
@@ -70,6 +71,14 @@ export default function (pi: ExtensionAPI) {
   const shim = applyRexSession(env);
   const diagnostic = shimDiagnostic(shim);
   if (diagnostic) process.stderr.write(`${diagnostic}\n`);
+
+  // Rex 同屏原生子代理以 --auto-approve 启动：消除 ask 弹窗，deny 仍拒绝。
+  // 只在 Rex 主会话设（早退条件已排除子代理/peer/桥子进程/Herdr/非 Rex）。
+  // 普通后台子代理走 in-process SDK、Herdr 子代理由 herdr daemon 启动，均不经过
+  // PI_SUBAGENT_PI_BINARY 解析，不受影响。wrapper 侧再验子进程 env：须同时有
+  // 原生 placed bridge 标记与 Rex 会话标记才注入，否则原样启动。
+  // 回滚：PI_REX_CHILD_AUTO_APPROVE=off。
+  applyRexChildLauncher(env);
 
   // conflict 是执行端兜底：两侧标记同时成立时，layout 与其它 Rex 动作一律拒绝。
   const runtime = registerRex(pi, { conflict: () => isHerdrSession(process.env) });

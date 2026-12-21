@@ -1,4 +1,4 @@
-# herdr config — Ghostty + OMP on macOS（2026-08-21 优化）
+# herdr config — Ghostty on macOS（2026-08-21 优化）
 # ~/.config/herdr/config.toml
 
 onboarding = false
@@ -85,15 +85,6 @@ description = "lazygit"
 width       = "90%"
 height      = "90%"
 
-# ── OMP Agent jump ─────────────────────────────────────
-# type=pane 新 pane 继承源 pane cwd（new_cwd=follow），直接 omp 即可；
-# 旧写法 ${HERDR_PANE_CWD:-$HOME} 变量不存在，会恒回退 $HOME
-[[keys.command]]
-key         = "prefix+ctrl+s"
-type        = "pane"
-command     = "omp"
-description = "New OMP pane"
-
 # ── UI ─────────────────────────────────────────────────
 [ui]
 # 2026-10-25：26→34 列，给 $summary 跑批标签留宽度（revert 删掉这行即回默认 26）
@@ -122,14 +113,6 @@ rows = [
   ["state_icon", "workspace", "tab"],
   ["agent", { token = "state_text", rules = [{ contains = "⏳", hide = true }] }],
   [{ token = "$summary", fg = "#89b4fa", rules = [{ contains = "⚠", fg = "#f38ba8", bold = true }] }],
-]
-
-# Per-agent custom rows
-[ui.sidebar.agents.rows_by_agent]
-omp = [
-  ["state_icon", "state_text", "workspace"],
-  ["terminal_title_stripped"],
-  ["agent"],
 ]
 
 # Workspace sidebar

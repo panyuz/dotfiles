@@ -1,12 +1,13 @@
 #!/usr/bin/env bun
 import { execFileSync } from 'node:child_process';
 import { getContext } from './rex-context.mjs';
+import { panesForCount, parseLayoutTree, resizePlan } from './rex-geometry.mjs';
 
 export const HELP = `Pi 工具调用速查（示例放在工具调用里，不是 shell 命令）
 后台  subagent({agent:'scout',task:'目标和验收条件',async:true})
 并行  subagent({workflow:'parallel',args:{tasks:[{agent:'scout',task:'A'},{agent:'scout',task:'B'}]},async:true})
 可见  subagent({agent:'worker',task:'目标和验收条件',label:'执行',async:true,options:{machine:'local'}})
-并排  rex_loop({action:'layout',run:'本会话返回的 run ID',side:'right',ratio:50})
+并排  rex_loop({action:'layout',run:'本会话返回的 run ID',side:'right',ratio:60})
 核对  subagent({action:'status',id})  活跃时补充指令 subagent({action:'steer',id,message})
 暂停  subagent({action:'interrupt',id})  恢复 subagent({action:'resume',id,message})  终止 subagent({action:'stop',id})
 详情  subagent({action:'guide',options:{topic:'tool-reference'}})
@@ -17,16 +18,16 @@ export const HELP = `Pi 工具调用速查（示例放在工具调用里，不�
 独立空终端  bun ~/.pi/agent/skills/rex-loop/scripts/rex-layout.mjs --plan 4
 明确要求后用 --panes 2|3|4 指定总数。只在当前主 pane 右侧增加空终端，不启动代理。`;
 
-const ratios = [[], [], [.5], [.5, .5], [.42, 1/3, .5]];
 const near = (a,b) => Number.isFinite(a) && Math.abs(a-b) < .02;
 function inspect(c, expected) {
   if (!c.ok || !c.block_id || !c.session_id || !c.window_id || c.layers?.length !== 1 || c.layers[0].kind !== 'tiled') throw Error('无法确认当前单层平铺窗口');
   const { layout, blocks } = c.layers[0];
   const n = blocks.length;
-  if (n < 1 || n > 4) throw Error('仅支持 1 至 4 个窗格');
+  const target = expected ?? panesForCount(n);
+  if (n < 1 || n > 4 || !target) throw Error('仅支持 1 至 4 个窗格');
   let node = layout;
   const ids = [];
-  for (const [i,ratio] of (expected ?? ratios[n]).entries()) {
+  for (const [i,ratio] of target.entries()) {
     const s = node?.split;
     if (s?.direction !== (i ? 'vertical' : 'horizontal') || !near(s.ratio,ratio)) throw Error('布局或比例已变化，保留当前窗口');
     ids.push(s.before?.block_id);
@@ -42,6 +43,8 @@ function rex(args) {
   return out.trim() ? JSON.parse(out) : {};
 }
 
+const RESIZE_REQUIRED = ['session_id','direction','before_block_id','after_block_id','ratio'];
+
 export async function arrange(total, apply, context = getContext, call = rex) {
   if (![2,3,4].includes(total)) throw Error('总窗格数只能为 2、3 或 4');
   const initial = await context();
@@ -54,19 +57,25 @@ export async function arrange(total, apply, context = getContext, call = rex) {
     const now = await context();
     if (now.session_id !== session || now.window_id !== win || now.block_id !== main || inspect(now, expected).join() !== ids.join()) throw Error('窗口或顺序变化，已停止');
   };
-  if (total === 4) {
-    const schema = call(['api','describe','session.resize_pane','--json']).input_schema;
-    if (!['session_id','direction','before_block_id','after_block_id','ratio'].every(k=>schema?.required?.includes(k))) throw Error('Rex 不支持预期的比例调整接口');
-  }
+  let schemaChecked = false;
   while (ids.length < total) {
     await verify();
     const created = call(['split','-s',session,'-b',ids.at(-1),ids.length === 1 ? '--split=right' : '--split=below','--ratio','50','--focus=false','-c',process.cwd(),'--json']);
     if (created.block_ids?.length !== 1 || !created.block_ids[0]) throw Error('创建结果不明');
     ids.push(created.block_ids[0]);
-    if (ids.length === 4) {
-      for (const i of [1,0]) {
-        await verify(i ? [.5,.5,.5] : [.5,1/3,.5]);
-        call(['api','call','-s',session,'session.resize_pane',JSON.stringify({before_block_id:ids[i],after_block_id:ids[i+1],direction:i?'vertical':'horizontal',ratio:ratios[4][i]})]);
+    // 共享几何（rex-geometry.mjs）：把偏离目标比例的 split 调回，先深后浅。
+    const now = await context();
+    if (now.session_id !== session || now.window_id !== win || now.block_id !== main) throw Error('窗口或顺序变化，已停止');
+    const step = resizePlan(parseLayoutTree(now.layers?.[0]?.layout), main);
+    if (step.shape !== 'canonical') throw Error('布局形状不符合预期，保留当前窗口');
+    if (step.resizes.length) {
+      if (!schemaChecked) {
+        const schema = call(['api','describe','session.resize_pane','--json']).input_schema;
+        if (!RESIZE_REQUIRED.every(k=>schema?.required?.includes(k))) throw Error('Rex 不支持预期的比例调整接口');
+        schemaChecked = true;
+      }
+      for (const r of step.resizes) {
+        call(['api','call','-s',session,'session.resize_pane',JSON.stringify({before_block_id:r.before_block_id,after_block_id:r.after_block_id,direction:r.direction,ratio:r.ratio})]);
       }
     }
     await verify();

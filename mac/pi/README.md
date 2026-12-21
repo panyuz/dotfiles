@@ -25,4 +25,4 @@ local.json 是扁平的 JSON 对象。键名对应模板中的 @@ 标记。可�
 
 ## 日常维护
 
-可写 JSON 保存在本机。模板代表恢复基线，更新后手工核对脱敏字段。Pi 版安装守卫从 2026-09-13 的 OMP 版本迁入。当前 Pi 使用 mac/pi/agent/extensions/guard-system-install.ts。历史 OMP 和 Paseo 副本保留原状。
+可写 JSON 保存在本机。模板代表恢复基线，更新后手工核对脱敏字段。Pi 版安装守卫从 2026-09-13 的 OMP 版本迁入。当前 Pi 使用 mac/pi/agent/extensions/guard-system-install.ts。

@@ -10,7 +10,7 @@ disable-model-invocation: true
 
 <!-- pi-orchestrator:herdr-routing:begin -->
 - 日常任务用后台 pi-subagents。用户明确要求同屏或现场接管时才操作 Herdr App。时长、联网和跨机本身不触发分屏。
-- herdr_loop 先 context 核对本机终端，再按需 rename、status、dispatch、followup。共享 tab 保留原名。
+- herdr_loop 先 context 核对本机终端，再按需 rename、status、dispatch、followup。保留用户命名和共享 tab 的主任务名，不为改名新建终端。
 - 只跟进本次已确认的 peer。peer 只执行和回报，不再派发。blocked 或结果未知就停止并报告，不用 --force。
 - 同屏按需查 /skill:herdr-loop。窗口由 herdr-app 管，终端由 hc 管。只对明确的目标操作。
 <!-- pi-orchestrator:herdr-routing:end -->

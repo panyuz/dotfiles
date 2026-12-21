@@ -5,7 +5,12 @@
 //   context  只读坐标（whoami 核验过的 session / window / block + 当前窗口 pane 列表）
 //   status   只读主 pane 的 program_status 与是否 blocked
 //   rename   只改 whoami 所在主 tab 名，并同步本 Pi 会话名
-//   layout   「显式同屏」时才用的安全辅助：把一条**已验证归属**的原生子 tab 并排到主 block 旁
+//   layout   「显式同屏」时才用的安全辅助：把一条**已验证归属**的原生子 tab 并排到主 block 旁。
+//            目标几何（用户明确要求）：主 pane 40%、右侧 60%、右列最多 3 个上下等分；
+//            放置前先惰性回收右侧已终态的同屏 pane（complete/failed/stopped），完成任务后的
+//            pane 平时保留可查看，等下一次同屏派发才腾位。比例常量与布局算法只在
+//            `skills/rex-loop/scripts/rex-geometry.mjs`，终态判定与 close 只在
+//            `rex-pane-reclaim.mjs`；本文件不含比例算法，只核验证据与拼固定 argv。
 //
 // 另有一条不在工具参数里的自动路径（child-label.ts）：`tool_result` 钩子看到本会话以
 // `machine: "local"` 启动的原生 run 时，把该子 tab 与 pane 标签改成 `🐙sub <label>`
@@ -38,7 +43,17 @@ import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createChildLabeler } from "./child-label.ts";
+import { createChildLabeler, isLocalPlacement } from "./child-label.ts";
+import { reclaimFinishedPanes, type OwnedPane } from "./reclaim.ts";
+import {
+  CHILD_SHARE_PCT,
+  RIGHT_MAX,
+  canonicalShape,
+  parseLayoutTree,
+  planNextMove,
+  resizePlan,
+  verifyRatios,
+} from "../../../../skills/rex-loop/scripts/rex-geometry.mjs";
 
 export const TOOL_NAME = "rex_loop";
 /** 固定脚本目录（skill 部署位置，dotfiles 真源经符号链接到此）。只剩只读坐标脚本在用。 */
@@ -54,6 +69,22 @@ export type Side = (typeof SIDES)[number];
 
 export const MAX_NAME_CHARS = 60;
 export const TIMEOUTS = { context: 15000, status: 15000, rename: 15000, layout: 20000 } as const;
+
+/**
+ * journal 短重试（只针对 unregistered-run 的放置竞态）：machine:local 原生放置后，
+ * journal 由上游在 pane 创建成功后异步写盘；layout 若在写盘前到达，会误报
+ * unregistered-run。仅当「父绑定可核验且该 run 由本会话 machine:local 启动」时，
+ * 按固定短间隔重读 journal，最多 4 次、总等待约 2 秒；仍未出现就原样报
+ * unregistered-run，不猜、不移动。其余失败（ambiguous-run、journal-invalid、
+ * ownership-mismatch 等）不重试。
+ */
+export const JOURNAL_WAIT = { attempts: 4, intervalMs: 500 } as const;
+
+const defaultWait = (ms: number) =>
+  new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
 
 const UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
 export const FULL_ID = {
@@ -88,9 +119,9 @@ export function checkRunId(value: unknown): string {
   return run;
 }
 
-/** 分栏比例：移动方（子 tab）占的百分比，1–99。 */
+/** 分栏比例：子 pane（移动方）占主|右横分的百分比，1–99；默认 60 = 主 40%（见 rex-geometry.mjs）。 */
 export function checkRatio(value: unknown): number {
-  if (value === undefined || value === null || value === "") return 50;
+  if (value === undefined || value === null || value === "") return CHILD_SHARE_PCT;
   const n = Number(value);
   if (!Number.isInteger(n) || n < 1 || n > 99) throw new Error("ratio 必须是 1–99 的整数");
   return n;
@@ -177,6 +208,10 @@ export type RexRuntimeOptions = {
   conflict?: () => boolean;
   /** Pi agent 目录（放置日志的根）；测试注入用。 */
   agentDir?: string;
+  /** pi-subagents 临时根（status.json 所在）；缺省由 helper 按 env/tmpdir 解析，测试注入用。 */
+  tempRoot?: string;
+  /** journal 短重试参数与 sleep 注入（离线测试用）；缺省 JOURNAL_WAIT + 真实 setTimeout。 */
+  journalWait?: { attempts?: number; intervalMs?: number; sleep?: (ms: number) => Promise<void> };
 };
 
 const fail = (code: string, error: string, extra: Record<string, unknown> = {}): ToolResult => ({
@@ -252,7 +287,7 @@ export function publicRunIds(journalRunId: string): string[] {
 export const PLACED_LAUNCH_TOOLS = ["subagent", "subagent_launch"] as const;
 
 export type ParentBinding =
-  | { ok: true; sessionId: string; runs: Set<string> }
+  | { ok: true; sessionId: string; runs: Set<string>; localRuns: Set<string> }
   | { ok: false; result: ToolResult };
 
 function collectRunIds(value: unknown, into: Set<string>, depth: number): void {
@@ -273,6 +308,10 @@ function collectRunIds(value: unknown, into: Set<string>, depth: number): void {
  *
  * 读不到 sessionManager / sessionId / branch，或记录里没有该 run：一律 fail closed。
  * 不靠 journal、不靠消息正文、不靠 label，也不写任何状态。
+ *
+ * `localRuns` 是其中由本会话以 `machine: "local"` 启动的 run（按 toolCallId 配对
+ * assistant 消息里结构化的 toolCall arguments，复用 `isLocalPlacement` 判定；
+ * 配不上或 arguments 缺失时不算 local）。供 journal 未就绪时的有限短重试做门槛。
  */
 export function readParentBinding(ctx: unknown): ParentBinding {
   const sm = (ctx as { sessionManager?: Record<string, unknown> } | undefined)?.sessionManager;
@@ -295,15 +334,30 @@ export function readParentBinding(ctx: unknown): ParentBinding {
     };
   }
   const runs = new Set<string>();
+  const localRuns = new Set<string>();
+  /** toolCallId → 该次 subagent 调用的入参是否 machine:local（只读结构化 arguments）。 */
+  const localToolCalls = new Set<string>();
   for (const entry of Array.isArray(branch) ? branch : []) {
     const message = (entry as { type?: unknown; message?: unknown })?.type === "message"
       ? ((entry as { message?: Record<string, unknown> }).message ?? null)
       : null;
-    if (!message || message.role !== "toolResult") continue;
+    if (!message) continue;
+    if (message.role === "assistant") {
+      for (const part of Array.isArray(message.content) ? (message.content as Array<Record<string, unknown>>) : []) {
+        if (part?.type !== "toolCall") continue;
+        if (!(PLACED_LAUNCH_TOOLS as readonly string[]).includes(String(part.name ?? ""))) continue;
+        if (isLocalPlacement(part.arguments)) localToolCalls.add(String(part.id ?? ""));
+      }
+      continue;
+    }
+    if (message.role !== "toolResult") continue;
     if (!(PLACED_LAUNCH_TOOLS as readonly string[]).includes(String(message.toolName ?? ""))) continue;
-    collectRunIds(message.details, runs, 0);
+    const fromThisCall = new Set<string>();
+    collectRunIds(message.details, fromThisCall, 0);
+    for (const id of fromThisCall) runs.add(id);
+    if (localToolCalls.has(String(message.toolCallId ?? ""))) for (const id of fromThisCall) localRuns.add(id);
   }
-  return { ok: true, sessionId, runs };
+  return { ok: true, sessionId, runs, localRuns };
 }
 
 /**
@@ -344,6 +398,43 @@ export function readJournal(runId: string, agentDir?: string): JournalRead {
   return { ok: true, identity: identity as PlacedIdentity };
 }
 
+/**
+ * 主窗口里包含主 block 的那一层布局树。没有 layout 字段（旧实况）或找不到主 block 时返回 null，
+ * 由调用方走保守路径（不解析形状、不做等分）。
+ */
+export function findMainLayer(view: any, windowId: string, mainBlockId: string) {
+  const window = (Array.isArray(view?.windows) ? view.windows : []).find((w: any) => w?.window_id === windowId);
+  for (const layer of Array.isArray(window?.layers) ? window.layers : []) {
+    const parsed = parseLayoutTree(layer?.layout);
+    if (parsed.ok && parsed.leaves.includes(mainBlockId)) return { layer, parsed };
+  }
+  return null;
+}
+
+/**
+ * 本会话、本机原生放置的 journal 清单（只读扫描）。调用方再按 paneId 与父会话绑定
+ * 过滤出「右侧同屏 pane → 拥有它的 run」映射；其余 journal 一律不碰。
+ */
+export function scanOwnedJournals(agentDir: string | undefined, sessionId: string) {
+  const dir = journalDir(agentDir);
+  let names: string[];
+  try {
+    names = readdirSync(dir).filter((name) => name.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  const out: Array<{ journalRunId: string; identity: PlacedIdentity }> = [];
+  for (const name of names) {
+    const runId = name.slice(0, -".json".length);
+    const journal = readJournal(runId, agentDir);
+    if (!journal.ok) continue;
+    if (journal.identity.machineId !== "local" || journal.identity.target !== "local") continue;
+    if (journal.identity.session !== sessionId) continue;
+    out.push({ journalRunId: runId, identity: journal.identity });
+  }
+  return out;
+}
+
 export function createRexRuntime(options: RexRuntimeOptions = {}) {
   const exec = options.exec ?? execFileExec;
   const env = options.env ?? (process.env as Record<string, string | undefined>);
@@ -351,6 +442,11 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
   const namePiSession = options.namePiSession;
   const conflict = options.conflict;
   const agentDir = options.agentDir;
+  const journalWait = {
+    attempts: options.journalWait?.attempts ?? JOURNAL_WAIT.attempts,
+    intervalMs: options.journalWait?.intervalMs ?? JOURNAL_WAIT.intervalMs,
+    sleep: options.journalWait?.sleep ?? defaultWait,
+  };
 
   const role = () => String(env.PI_LOOP_ROLE ?? "").trim();
 
@@ -563,7 +659,10 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
    *   非 Rex 主进程角色、run 未登记或有多个候选、日志不合法、**不属于本父会话**、
    *   跨 Rex session、block 与主 block 相同、子 tab 与主 tab 同窗、
    *   子 tab 不是只有一个 pane 的放置 tab、block 已不在实况、
-   *   子 pane 内已不是运行中的 Pi（退出即拒绝）。
+   *   子 pane 内已不是运行中的 Pi（退出即拒绝）、
+   *   右侧已有 3 个未结束同屏 pane、右侧存在归属不明 pane。
+   * 放置前先惰性回收右侧已终态（complete/failed/stopped）的本会话 pane；
+   * 回收失败只报告不重试，完成后的 pane 平时保留可查看。
    */
   async function actionLayout(params: RexParams, signal?: AbortSignal, ctx?: unknown): Promise<ToolResult> {
     if (role() === "peer") {
@@ -587,21 +686,41 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
     if (!id.ok) return id;
     const { session_id: sessionId, window_id: mainWindow, block_id: mainBlock } = id.value;
 
-    const resolved = resolveJournalRunId(runId, agentDir);
+    let resolved = resolveJournalRunId(runId, agentDir);
+    let binding: ParentBinding | null = null;
+    if (!resolved.ok && resolved.result.code === "unregistered-run") {
+      // 放置竞态：父绑定可核验且该 run 由本会话 machine:local 启动时，journal 可能还没写盘。
+      // 只在这种窄前提下有限短重试；其余（含父绑定不可核验的 foreign run）立即原样失败。
+      binding = readParentBinding(ctx);
+      const parentRunId = JOURNAL_SUFFIX.test(runId) ? runId.replace(JOURNAL_SUFFIX, "") : runId;
+      const localDispatch = binding.ok && (binding.localRuns.has(runId) || binding.localRuns.has(parentRunId));
+      if (localDispatch) {
+        for (let attempt = 0; attempt < journalWait.attempts; attempt++) {
+          if (signal?.aborted) break;
+          await journalWait.sleep(journalWait.intervalMs);
+          if (signal?.aborted) break;
+          const retried = resolveJournalRunId(runId, agentDir);
+          if (retried.ok || retried.result.code !== "unregistered-run") {
+            resolved = retried;
+            break;
+          }
+        }
+      }
+    }
     if (!resolved.ok) return resolved.result;
     const journal = readJournal(resolved.runId, agentDir);
     if (!journal.ok) return journal.result;
     const placed = journal.identity;
 
     // 父会话绑定：只认本 Pi session 记录里结构化的 subagent 工具结果，不认消息文本、不只看 Rex session。
-    const binding = readParentBinding(ctx);
-    if (!binding.ok) return binding.result;
+    const bound = binding ?? readParentBinding(ctx);
+    if (!bound.ok) return bound.result;
     const wanted = publicRunIds(placed.runId);
-    if (!wanted.some((runIdValue) => binding.runs.has(runIdValue))) {
+    if (!wanted.some((runIdValue) => bound.runs.has(runIdValue))) {
       return fail("not-parent-run", "该 run 不是本 Pi 会话启动的（会话记录里没有对应的 subagent 工具结果）；不动它", {
         retryable: false,
-        parent_session: binding.sessionId,
-        known_runs: binding.runs.size,
+        parent_session: bound.sessionId,
+        known_runs: bound.runs.size,
         instruction: "只对本会话亲自启动的 run 分栏；不要用其它会话、旧会话或文本中出现的 run id",
       });
     }
@@ -666,12 +785,80 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
       return fail("child-exited", `子 Pi 已退出（state=${state}）；不移动`, { retryable: false });
     }
 
-    // 固定 argv：block 与 anchor 都是核验过的完整 ID，比例是 1–99 的整数，无 shell。
-    const moved = await exec(
-      REX,
-      ["move", placed.paneId, side, mainBlock, "--ratio", String(ratio), "-s", sessionId, "--autostart=false"],
-      { timeout: TIMEOUTS.layout, signal },
+    // ── 惰性回收：右侧已终态的本会话 pane 先腾位；运行中/未知/外属 pane 一律不动 ──
+    const paneOwner = new Map<string, OwnedPane>();
+    for (const entry of scanOwnedJournals(agentDir, sessionId)) {
+      const identity = entry.identity;
+      if (!isFullId("block", identity.paneId)) continue;
+      if (!publicRunIds(entry.journalRunId).some((runIdValue) => bound.runs.has(runIdValue))) continue;
+      paneOwner.set(identity.paneId, {
+        paneId: identity.paneId,
+        journalRunId: entry.journalRunId,
+        publicIds: publicRunIds(entry.journalRunId),
+        identity,
+      });
+    }
+    const mainLayerBefore = findMainLayer(before.view, mainWindow, mainBlock);
+    const shapeBefore = mainLayerBefore ? canonicalShape(mainLayerBefore.parsed, mainBlock) : { ok: false as const };
+    const rightBefore = shapeBefore.ok
+      ? shapeBefore.rightLeaves
+      : blocks
+          .filter((entry) => entry.window_id === mainWindow)
+          .map((entry) => entry.block?.block_id)
+          .filter((id): id is string => typeof id === "string" && id && id !== mainBlock);
+    const reclaim = await reclaimFinishedPanes(
+      { exec, bun: BUN, scriptDir, programRecord, tempRoot: options.tempRoot },
+      { sessionId, owned: rightBefore.flatMap((id) => (paneOwner.has(id) ? [paneOwner.get(id) as OwnedPane] : [])), signal },
     );
+    const reclaimedPaneIds = new Set(reclaim.reclaimed.map((out) => out.pane_id));
+
+    // 回收改变了布局时重读实况；关闭失败/保留的 pane 以实况为准。
+    let current = before;
+    if (reclaim.reclaimed.length > 0) {
+      const mid = await sessionView(sessionId, signal);
+      if (!mid.ok) {
+        return fail("precheck-failed", `回收后读不到 session 实况（${mid.code ?? "error"}）：${mid.detail}`, {
+          retryable: false,
+          reclaim,
+        });
+      }
+      current = mid;
+    }
+    const blocksNow = blocksOf(current.view);
+    const layerNow = findMainLayer(current.view, mainWindow, mainBlock);
+    const shapeNow = layerNow ? canonicalShape(layerNow.parsed, mainBlock) : { ok: false as const };
+    const rightNow = shapeNow.ok
+      ? shapeNow.rightLeaves
+      : blocksNow
+          .filter((entry) => entry.window_id === mainWindow)
+          .map((entry) => entry.block?.block_id)
+          .filter((id): id is string => typeof id === "string" && id && id !== mainBlock);
+
+    // 归属不明（非本会话放置/手动创建）的右侧 pane 存在时不做同屏放置：等分 resize 会
+    // 改变无关 pane 的大小，宁可拒绝也不动它们。
+    const foreignPanes = rightNow.filter((id) => !paneOwner.has(id));
+    if (foreignPanes.length > 0) {
+      return fail("foreign-pane", "主窗口右侧有归属不明的 pane；为不移动无关 pane，本次不做同屏放置", {
+        retryable: false,
+        foreign_panes: foreignPanes,
+        reclaim,
+      });
+    }
+    if (rightNow.length >= RIGHT_MAX) {
+      return fail("layout-limit", `右侧已有 ${rightNow.length} 个同屏 pane 且均未结束；最多 ${RIGHT_MAX} 个`, {
+        retryable: false,
+        right_panes: rightNow,
+        reclaim,
+        instruction: "等一个同屏代理结束后再派发，或先 subagent({ action: \"stop\" }) 终止一个再试",
+      });
+    }
+
+    // ── 放置：形状可解析时按几何计划（首块 right 主块、后续 below 右列末叶），否则保守回退 ──
+    const plan = shapeNow.ok ? planNextMove(layerNow?.parsed as any, mainBlock, ratio) : null;
+    const moveArgs = plan
+      ? ["move", placed.paneId, plan.direction, plan.anchor, "--ratio", String(plan.ratioPct), "-s", sessionId, "--autostart=false"]
+      : ["move", placed.paneId, side, mainBlock, "--ratio", String(ratio), "-s", sessionId, "--autostart=false"];
+    const moved = await exec(REX, moveArgs, { timeout: TIMEOUTS.layout, signal });
     if (!moved.ok) {
       return fail("layout-failed", `rex move 失败（${moved.code ?? "error"}）：${moved.detail}`, {
         retryable: false,
@@ -680,6 +867,7 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
         main_window: mainWindow,
         child_block: placed.paneId,
         child_window: placed.tabId,
+        reclaim,
         instruction: "分栏未完成：原生 tab 保持原样，不要重试或手工改布局；先向用户报告事实",
       });
     }
@@ -688,6 +876,7 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
     if (!after.ok) {
       return fail("layout-unverified", `分栏后读不到实况（${after.code ?? "error"}）：${after.detail}`, {
         retryable: false,
+        reclaim,
         instruction: "结果未确认：不要重试，先人工看主 tab",
       });
     }
@@ -698,26 +887,116 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
     if (!sameWindow) {
       return fail("layout-unverified", "分栏后两个 block 不在同一窗口；如实回报，不重试", {
         retryable: false,
+        reclaim,
         main_window: mainAfter?.window_id ?? null,
         child_window: childAfter?.window_id ?? null,
         instruction: "布局未按预期生效：保持原样并报告，不重试、不手工改布局",
       });
     }
     const finalWindowBlocks = afterBlocks.filter((entry) => entry.window_id === childAfter?.window_id);
-    return {
+
+    // ── 等分：几何 helper 出 resize 计划（先深后浅），执行后复查；形状/比例不合预期只报告 ──
+    const mainShare = 1 - ratio / 100;
+    const layerAfter = findMainLayer(after.view, mainWindow, mainBlock);
+    const balance: Record<string, unknown> = { attempted: false };
+    let balancedView = after;
+    if (layerAfter) {
+      const balancePlan = resizePlan(layerAfter.parsed, mainBlock, mainShare);
+      if (balancePlan.shape !== "canonical") {
+        balance.unexpected_shape = balancePlan.reason;
+      } else {
+        balance.attempted = true;
+        balance.resizes = balancePlan.resizes;
+        if (balancePlan.resizes.length > 0) {
+          const described = await exec(REX, ["api", "describe", "session.resize_pane", "--json"], {
+            timeout: TIMEOUTS.layout,
+            signal,
+          });
+          const schema = described.ok ? parseJson(described.stdout).value?.input_schema : null;
+          const required = ["session_id", "direction", "before_block_id", "after_block_id", "ratio"];
+          if (!required.every((key) => schema?.required?.includes(key))) {
+            balance.resize_unsupported = true;
+          } else {
+            balance.applied = [];
+            for (const resize of balancePlan.resizes) {
+              const applied = await exec(
+                REX,
+                [
+                  "api",
+                  "call",
+                  "-s",
+                  sessionId,
+                  "session.resize_pane",
+                  JSON.stringify({
+                    before_block_id: resize.before_block_id,
+                    after_block_id: resize.after_block_id,
+                    direction: resize.direction,
+                    ratio: resize.ratio,
+                  }),
+                ],
+                { timeout: TIMEOUTS.layout, signal },
+              );
+              if (!applied.ok) {
+                balance.resize_failed = `session.resize_pane 失败（${applied.code ?? "error"}）：${applied.detail}`;
+                break;
+              }
+              (balance.applied as unknown[]).push({ before: resize.before_block_id, after: resize.after_block_id, direction: resize.direction, ratio: resize.ratio });
+            }
+            if (!balance.resize_failed) {
+              const settled = await sessionView(sessionId, signal);
+              if (!settled.ok) {
+                balance.unverified = `复查读不到实况（${settled.code ?? "error"}）：${settled.detail}`;
+              } else {
+                balancedView = settled;
+                const layerSettled = findMainLayer(settled.view, mainWindow, mainBlock);
+                const verified = layerSettled
+                  ? verifyRatios(layerSettled.parsed, mainBlock, mainShare)
+                  : { ok: false, reason: "layout-missing", deviations: [] };
+                balance.verified = verified.ok;
+                if (!verified.ok) balance.deviations = verified.deviations;
+              }
+            }
+          }
+        }
+      }
+    }
+    const settledBlocks = blocksOf(balancedView.view);
+    const settledChild = settledBlocks.find((entry) => entry.block?.block_id === placed.paneId);
+    const unbalanced = balance.unexpected_shape || balance.resize_unsupported || balance.resize_failed || balance.unverified || balance.verified === false;
+    const finalRight = settledChild
+      ? settledBlocks
+          .filter((entry) => entry.window_id === settledChild.window_id)
+          .map((entry) => entry.block?.block_id)
+          .filter((id): id is string => typeof id === "string" && id !== mainBlock)
+      : [];
+
+    const base = {
       ok: true,
-      code: "ok",
       session_id: sessionId,
-      window_id: childAfter?.window_id ?? mainWindow,
+      window_id: settledChild?.window_id ?? mainWindow,
       main_block: mainBlock,
       child_block: placed.paneId,
       run_id: runId,
-      side,
+      side: plan ? plan.direction : side,
       ratio,
       native_session_id: placed.nativeSessionId,
       pane_count: finalWindowBlocks.length,
       moved_from: placed.tabId,
+      main_ratio: mainShare,
+      right_panes: finalRight,
+      reclaim,
     };
+    if (unbalanced) {
+      // 子 pane 已并入主 tab，但等分/形状未确认：如实报告事实，不假装已按 40/60 等分。
+      return {
+        ...base,
+        code: "placed-unverified",
+        balance,
+        retryable: false,
+        instruction: "子 pane 已并排，但等分未确认；向用户报告实况，不要盲目重试或手工改布局",
+      };
+    }
+    return { ...base, code: "ok", balance };
   }
 
   async function run(params: RexParams, opts: { signal?: AbortSignal; ctx?: unknown } = {}): Promise<ToolResult> {
@@ -778,7 +1057,7 @@ export const parameters = {
         "layout：本次原生放置返回的 run id（父 runId 或完整日志名；必须是本会话启动的 run；不接受 block、window 或 label）",
     },
     side: { type: "string", enum: [...SIDES], description: "layout：并排方向（默认 right）" },
-    ratio: { type: "number", description: "layout：子 tab 占分栏的百分比（1–99，默认 50）" },
+    ratio: { type: "number", description: "layout：子 pane 占主|右横分的百分比（1–99，默认 60 = 主 40%；右列上下等分固定）" },
   },
   required: ["action"],
   additionalProperties: false,
@@ -806,7 +1085,8 @@ const GUIDELINES = [
 export const REX_ROUTING_LINES = [
   "Default: background subagents. Rex-visible only on explicit same-screen/live-interrupt request: subagent({ agent, task, async: true, options: { machine: 'local' } }).",
   "Placement owns pane, bridge, steer/interrupt/stop and reporting; no second dispatch path. interrupt pauses (resumable), stop terminates.",
-  "rex_loop: context, status, rename (main tab + Pi session), layout (only explicit side-by-side, this session's run id, failure keeps the native tab).",
+  "rex_loop: context, status, rename (main tab + Pi session), layout (explicit side-by-side only, this session's run id; main 40% + up to three equal right panes).",
+  "Finished same-screen panes stay visible; next layout reclaims terminal (complete/failed/stopped), parent-bound panes before placing; one attempt, failures reported.",
   "Child tab/pane labels auto-name to 🐙sub + label (or agent + run id); never overwrite a manual rename or the shared main tab; peers name only their own session.",
 ];
 
