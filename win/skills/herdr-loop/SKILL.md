@@ -1,52 +1,59 @@
 ---
 name: herdr-loop
-description: 手动按 hc 进程安排 Herdr App 同屏，检查、显示、收起或调整已有终端。
+description: Windows 交互主会话先 rename，再 context；dispatch 主模式用 hc 子终端跑 pi 任务，原生 pi-subagents 保留为后台批量直接路径。
 disable-model-invocation: true
 ---
 
-# Herdr 同屏（Windows）
+# Herdr 适配层（hc 子终端模式）
 
-保留全局后台委派策略。先确定工作进程，再决定是否显示。加载技能、列出进程或查看状态不会启动任务。
+`herdr_loop` 固定六个动作：`rename` 启动门、`context` 只读确认、`dispatch` 经 `hc.exe` 启动当前终端的 hc 子终端跑 pi 任务、`status`/`followup`/`stop` 映射 hc 的 `get`/`send`/`interrupt`/`kill` 与 `wait`，并在 hc 不可达或句柄丢失时保留 `unknown`。不再经原生 `pi-subagents` 转调 `dispatch`；原生 0.91 后台 runner 仍是主会话可直接调用的批量路径。禁止同屏、面板、终端标签/布局操作，禁止 Rex。
 
 <!-- pi-orchestrator:herdr-routing:begin -->
-- 日常任务用后台 pi-subagents。用户明确要求同屏或现场接管时才操作 Herdr App。时长、联网和跨机本身不触发分屏。
-- herdr_loop 先 context 核对本机终端，再按需 rename、status、dispatch、followup。命名与共享 tab 规则见全局 AGENTS。
-- 只跟进本次已确认的 peer。peer 只执行和回报，不再派发。blocked 或结果未知就停止并报告，不用 --force。
-- 同屏按需查 /skill:herdr-loop。窗口由 herdr-app 管，终端由 hc 管。只对明确的目标操作。
+- Windows 交互主会话新建、恢复、接管、切换主任务或重载后，第一动作必须是 herdr_loop action=rename（只改当前 Pi 主会话名；非空原名保留，空名用默认名，同名幂等），成功后再 action=context 确认会话名、cwd 与门控状态；任一步失败或未确认即闭锁停报，重新从 rename 开始，不派发。
+- rename → context 后 dispatch 主模式为 hc 子终端：herdr_loop action=dispatch 校验 agent/task/taskId/taskDir/cwd/label 后，用固定 hc.exe 启动当前 HC_TERMINAL_ID 的子终端跑 pi 任务（pi --auto-approve --name <hcName>，子会话 rename 保留该名），登记句柄/名称/taskDir/label/startedAt；timeoutMs 可选，传了作为 hc wait 超时，不传不等待。
+- status/followup/stop 映射 hc get（状态）、hc send（跟进/注入输入）、hc interrupt（interrupt:true 停当前回合）与 hc kill（默认终止，随后 hc wait 取退出码）；hc 不可达或句柄丢失返回 unknown，不猜、不重试。
+- 原生 pi-subagents 0.91 runner 保留为后台批量直接路径：subagent 顶层即启动、action 参数被拒绝；subagent_status/subagent_steer/subagent_resume/subagent_stop/subagent_wait/subagent_reply 是独立工具；批量 subagent_agents，编排 subagent_workflow；显式 async:true，timeoutMs 可选，label 派生会话名；不经 herdr_loop dispatch。
+- 子代理和 peer 禁止再派发或调用 subagent/subagent_workflow/subagent_launch/subagent_schedule/subagent_refine/subagent_project/loop 工具（herdr 扩展 tool_call 阻断）；rename→context 前原生 subagent/subagent_workflow/subagent_launch 被 tool_call 启动门拦截（subagent_workflow validate:true 例外），完成后原生派发须显式 async:true；禁止同屏、面板、终端布局和 Rex；少用工具经 tool_search 按需加载。
 <!-- pi-orchestrator:herdr-routing:end -->
 
-## 1. 确认进程
+## 1. 启动协议
 
-先看 `hc --skill` 和 `herdr-app --skill`。用 `hc get` 核对主终端 `$env:HC_TERMINAL_ID`。用 `hc ls --json` 查看进程关系。脚本只列出当前主终端在本机的直接子进程。完整标识为 `地址@创建毫秒@PID`，从 list 复制。进程重启后重新核对名称、任务和新标识。
+1. 调用 `herdr_loop({action:"rename"})`。显式传 `name` 时用合法单行名（建议 emoji + 任务概要，≤60 字符，无控制字符，不以 `-` 开头）。省略 `name` 时保留非空原名（含 dispatch 用 `--name` 预置的子会话名）；空名使用默认名 `🧭 Herdr 主会话`；与当前名相同直接成功（`changed=false`）。`rename` 只改当前 Pi 主会话显示名；子会话由 dispatch 预命名，省略 `name` 时不会落到默认名。
+2. `rename` 失败（名称非法、会话 API 不可用、写入报错、改名未确认）立即停止，不调用 `context`/`dispatch`/`status`/`followup`/`stop`。
+3. 成功后调用 `herdr_loop({action:"context"})`，核对 `name`、`cwd`、`renamed`、`context_ready`、`ready`。可选传绝对存在的目录 `taskDir`：不存在/不是目录会使 `context` 顶层失败并闭锁整个启动门，后续必须重新 `rename` → `context`。未成功 `context` 前 `dispatch`/`status`/`followup`/`stop` 返回 `context-required`。
+4. 新会话、`/reload`、分支切换或真实用户新任务后重新从 `rename` 开始；完成通知等 `custom` 消息与工具续轮不重置。状态不明时先用 `status`（hc get）核对，不猜状态。
 
-```powershell
-bun "$HOME\.pi\agent\skills\herdr-loop\scripts\herdr-layout.mjs" --help
-bun "$HOME\.pi\agent\skills\herdr-loop\scripts\herdr-layout.mjs" list
-```
+## 2. dispatch 主路径（hc 子终端）
 
-- 普通 `pi-subagents` 任务用原生通知与 run ID。没有 hc 终端的任务不能直接 keep。不要为了显示而重新派发。
-- 独立 Pi 主会话可继续委派。受管子代理和带 peer 标记的执行进程只执行与回报。一个工作区只设一个写手。
-- 需要新建同机受管 peer 时，先核实任务、权限和可进入的绝对 taskDir。仅在用户要求且工具可用时走 `herdr_loop` 的 context → dispatch。核对返回的地址、进程和产物路径。使用默认模型 `magpie/group/deepseek-flash`，用户指定优先。现有扩展会带 `--keep` 与 `--auto-approve`，先确认用户接受该权限范围，deny 始终有效。Windows 保留 peer-launch.mjs 入口与现有编排器权限限制。
+- `herdr_loop({action:"dispatch", agent, task, taskId, taskDir?, cwd, label, timeoutMs?})` 经固定 `hc.exe`（`execFile`、参数数组、无 shell）运行 `hc run --bg --json --name <hcName> --cwd <cwd> --parent <HC_TERMINAL_ID> -- pi --auto-approve --name <hcName> <task>`，在当前主会话所属 hc 终端（`HC_TERMINAL_ID`）下启动子终端跑 pi 任务。
+- `pi` 的追加参数：`--auto-approve` 只回答权限 `ask`，`deny` 仍拒绝，避免子终端权限确认阻塞；`--name <hcName>` 让子会话启动即已命名，名字与 hc 终端名一致（同一个由 `taskId` 派生的合法名）。子会话的 `rename` 门省略 `name` 时保留非空原名，因此继承这个预置名，不落回默认名 `🧭 Herdr 主会话`；显式 `name` 仍可覆盖。
+- 成功后登记 `handle`（hc 地址 `tN`，同时作为 `runId` 返回）/`name`（由 `taskId` 派生的合法 hc 技术名）/`childSessionName`（与 hc 终端名一致）/`taskDir`/`label`/`startedAt`（并保留 `taskId`/`cwd`/`agent` 记录）。同一名称已登记时不重复创建。
+- `timeoutMs` 可选：省略时 dispatch 启动后立即返回，不等待；传入时转换为 `hc wait <handle> --json --timeout <秒>` 等待退出码，返回值放 `wait_result`（含 `exit_code`/`reason`）。不把 check-in 超时当失败。
+- hc 不可达、输出不是 JSON、缺少地址或 `name`/`parent` 与当前终端不符时保留 `unknown` 语义：`dispatch` 返回 `unknown`（或后续 `duplicate-refused`），不猜、不重试，先用 `status` 对账；已创建但归属不明时需人工核对 `hc ls`。
+- 不再经原生 `pi-subagents` 转调 `dispatch`。同样，主代理需要原生子代理时直接调用 `pi-subagents` 0.91 工具，不经 `herdr_loop`。
 
-## 2. 显示和修复
+## 3. 原生 pi-subagents（后台批量直接路径）
 
-`herdr-app ls` 核对 space、tab 和 pane，`herdr-app status` 检查焦点与缩放。GUI 不可达时保留进程，仅报告可确认的 hc 状态。PowerShell 中使用完整命令名。若当前会话缺少 shell 工具，报告限制，不切换执行路径。
+- 0.91 管理语法：`subagent` 顶层即启动、`action` 参数被拒绝；`subagent_status`/`subagent_steer`/`subagent_resume`/`subagent_stop`/`subagent_wait`/`subagent_reply` 是独立工具；批量用 `subagent_agents`，编排用 `subagent_workflow`（纯校验 `validate:true`）；子会话名由 `label` 派生，无 `sessionName` 参数；不传 `machine`。
+- 主会话直调原生后台 runner 时显式传 `async:true`；`timeoutMs` 可选（不传即默认无时间限制，传了就透传正整数毫秒）。并行 `tasks[]` 各项写 `agent`、`task`、`cwd`、`label`，`async`（与可选 `timeoutMs`）放顶层。
+- `stop` 默认终止（不可 resume）；`interrupt:true` 才是暂停。`contact_supervisor` 只在子会话内提问；父会话用 `subagent_reply` 回答。少用工具经 `tool_search` 按需加载。
+- 少用工具经 `tool_search` 按需加载；全局 `settings.json` 的 `defaultTools` 已含 `codemode`，工具是否可见以实际注册为准。原生派发被 herdr 扩展的 `tool_call` 启动门约束：`rename`→`context` 未完成前拦截 `subagent`/`subagent_workflow`（`validate:true` 除外）/`subagent_launch`；完成后 `subagent`/`subagent_workflow` 需显式 `async:true` 并拒绝前台开关。
+- 子代理名由 `label` 派生；`taskId`/`taskDir` 只留在协调层记录，需要产物路径时写进任务正文。完成靠通知，同一工作区只设一个写手。
 
-将以下参数接在上面的脚本路径后。A、B 均代表刚核对的完整进程标识。
+## 4. 兼容动作（hc 映射）
 
-| 操作 | 效果 |
-|---|---|
-| `check A` | 核对归属与当前 pane。已显示就复用 |
-| `show A` | 首个进程放在主终端右侧 |
-| `show B A` | 把 B 放在 A 下方。第三个跟在第二个下方 |
-| `park A` | 仅用户明确要求收起时使用。进程继续运行，但 core keep 会关闭 |
-| `swap A B` | 修复同一 tab 内两个子进程的位置 |
-| `resize A up 40` | 将 A 的边界向上移动 40 像素。其余方向见帮助 |
+| 动作 | hc 映射 |
+| --- | --- |
+| `dispatch` | `hc.exe run --bg --json --name <name> --cwd <cwd> --parent <HC_TERMINAL_ID> -- pi --auto-approve --name <name> <task>`；子会话名与 hc 名一致，子会话 rename 保留该预置名；登记 `handle`/`name`/`childSessionName`/`taskDir`/`label`/`startedAt`；`timeoutMs` 可选作为 `hc wait` 超时 |
+| `status` | `hc get <runId> --json`；返回 `handle`/`name`/`state`/`terminal_status`/`turn`/`exit_code`/`reason` 等；省略 `runId` 时列出已登记终端；hc 不可达或句柄丢失返回 `unknown` |
+| `followup` | `hc send --json <runId> <text>`；传 `timeoutMs` 时加 `--wait --timeout <秒>`；失败时不可达/句柄丢失为 `unknown`，其余为 `hc-error` |
+| `stop` | `interrupt:true` 用 `hc interrupt --json <runId>`；默认用 `hc kill --json <runId>` 后 `hc wait --json <runId>` 取退出码（可带 `timeoutMs` 转换的 `--timeout`） |
 
-同屏上限一主三从。窗口有 mod、缩放或自定义布局时先核对，无法判断容量就停。目标已在其他 tab 时保留原位。调整前核对 `herdr-app commands` 支持相应动作。调整后检查 ls、status 和实际画面。像素位移不保证精确比例。状态未知时不重试，不关闭进程，不重置全局布局。
+`status`/`followup`/`stop` 不要求目标已经登记（`runId` 可直接给 hc 句柄或名称）；`unknown` 不靠猜或重试消除，需对账（`status`）或人工核对 `hc ls`。
 
-## 3. 跟进和跨机
+## 5. 边界与验证
 
-- 原生子代理和 hc 进程分别管理。只向本次已登记、归属一致且空闲的 peer 跟进。运行中、受阻或状态未知时不输入命令。报告和回执按 taskId、attemptId、reportPath 核对，验收实际产物。没有通知时按需查一次状态，不轮询、不重复派发。
-- 先用 `hc machine ls` 确认跨机通道。远端地址保留机器前缀，如 `panpc/t7`。在进程所在主机核对 PID 和父子关系，在窗口所在主机管理显示。脚本只接受本机地址。远端文件用 `hc file read --on <machine> <绝对路径>`。无反向通道时以远端产物为准，不承诺自动回报。
-- 收尾报告进程、显示位置、验证结果及仍在运行的任务。关闭窗口不等于结束进程。未经授权不停止 App、core 或已有终端。
+- Windows 宿主固定为 npm Pi + Node runner；不切换 standalone。
+- 唯一允许的子进程调用是固定路径 `hc.exe` 的 `execFile` 参数数组；不写任意 shell/命令，不操作终端标签/布局，不使用 Rex，不绕过 herdr 启动门或权限门。
+- 子代理与 peer 只执行与回报：禁止再派发、禁止调用 loop 工具、禁止使用少用派发类工具（herdr 扩展的 `tool_call` 在子代理/peer/桥进程阻断）；与 `rename` 启动门、`context` 门和身份边界一致。
+- 离线测试不启动真实 hc 子终端：`node --test win/pi/tests/pi-orchestrator-herdr/herdr.win.test.mjs`。

@@ -1,66 +1,59 @@
-// herdr.ts — Herdr 版 loop 工具（Pi 扩展模块）。
+// herdr.ts — Herdr 适配层（hc 子终端模式，Pi 扩展模块）。
 //
-// 导出 registerHerdr(pi)：注册唯一工具 herdr_loop，五个固定动作
-// context / status / dispatch / followup / rename，全部走本机固定二进制与参数数组，
-// execFile 直连、无 shell、无通用命令、无任意 argv。
+// 导出 registerHerdr(pi)：注册唯一协调入口工具 `herdr_loop`。动作集固定为
+// rename / context / dispatch / status / followup / stop：
+//   1. rename：每任务第一动作，只改当前主 Pi 会话名；失败阻断后续动作。
+//   2. context：只读确认会话名、cwd 与门控状态；taskDir 存在性失败则闭锁。
+//   3. dispatch：校验输入后用 execFile 固定调用 `hc.exe run --bg --json`，
+//      启动当前 `HC_TERMINAL_ID` 的 hc 子终端并在其中运行 pi 任务（pi argv 带
+//      `--auto-approve` 与 `--name <hcName>`；子会话名与 hc 终端名一致，子会话
+//      rename 省略 name 时保留该预置名）；登记句柄（address）/名称/childSessionName/
+//      taskDir/label/startedAt。timeoutMs 可选：传了在启动后用 `hc wait --timeout`
+//      等退出码，不传不等待。
+//   4. status/followup/stop：映射 `hc get`（状态）、`hc send`（跟进/注入输入）、
+//      `hc interrupt`（停当前回合）与 `hc kill`（终止程序，随后 `hc wait` 取退出码）。
+//      hc 不可达或句柄丢失时保留 unknown 语义，不猜、不重试。
 //
-// 与 rex.ts 的边界（刻意重复，不互引）：本文件不 import rex.ts，不调用 Rex 的
-// rex 二进制、rex-*.mjs 脚本或 rex-loop 技能；rex.ts 也不依赖本文件。两侧只共用
-// 编排基础设施（权限门控、环境判定、注入时机、routing.ts 的读段工具）。
+// 唯一允许的子进程调用是固定二进制的 hc.exe（execFile、参数数组、无 shell）；
+// 不再经原生 pi-subagents 转调 dispatch，不写任意 shell/命令，不操作终端标签/布局。
+// 原生 pi-subagents 后台 runner 仍是主会话可直接调用的批量路径，不经本工具 dispatch。
 //
-// 安全边界（任一不满足即拒绝，不重试）：
-//   - HC_TERMINAL_ID 必须是本机终端地址，并同时对上 `herdr-app ls` 的 pane/tab/space
-//     与 `hc get` 的 address / state / herdr.tab / herdr.space；任一不一致就停，不猜。
-//   - taskDir 必须是绝对路径、真实存在、是目录且当前进程可读可进入；不绑定项目，也不设白名单根。
-//   - dispatch 的 argv 是固定模板：只放校验过的值，绝不放调用方给的命令。
-//   - 只登记本次确认创建的 peer（地址 + parent 与本终端一致 + name 唯一命中）。
-//   - 创建结果未知（超时、非 JSON、缺地址）就封锁后续 dispatch，只允许 context 对账。
-//   - PI_LOOP_ROLE=peer 的进程只能 context/status，不能 dispatch/followup/rename。
-//   - rename 只改已核验的本终端 tab 与自身 Pi 会话名；tab 有多个终端时只改 Pi 名，
-//     目标不取调用方输入，改完复查实况；不改技术 ID，不重建 tab。
-//   - 按实装版本（hc 0.1.23 / herdr-app 0.1.21）取命令：不用 `hc ls --on`、
-//     `machine: local`、`wait --children any` 等未发布或已变更语义的接口。
+// 启动门：任何任务第一动作必须是 `rename`；成功后再 `context`。之前 `context`/`dispatch`/
+// `status`/`followup`/`stop` 返回 `rename-required`；未成功 `context` 前 `dispatch`/`status`/
+// `followup`/`stop` 返回 `context-required`。
 //
-// Windows 版（与 mac 版同构，只换平台差异）：
-//   - 没有 /usr/bin/env：peer 的 PI_LOOP_ROLE 由本目录固定启动器 peer-launch.mjs 设置，
-//     该启动器只接受固定 3 项前缀（node 绝对路径 + 启动器 + Pi 启动器），不用 shell。
-//   - hc 0.1.23 的 `run` 没有 --env（只有 `exec` 有），因此不能用环境前缀 argv。
-//   - 所有二进制与目录都用本机绝对路径常量，不经 PATH 解析；派发前逐个核对存在。
-//
-// 依赖：node 内置模块 + 本目录 routing.ts + 可选 type-only 导入。
+// 边界：仅交互主会话注册工具与规则；子代理、`PI_ORCHESTRATOR_CHILD=1`、peer、桥子进程
+// 不注册工具、不执行任何动作（入口仅保留 tool_call 递归派发阻断）。主会话的 tool_call
+// 启动门拦截未 rename → context 前的原生 subagent/subagent_workflow/subagent_launch，
+// 要求原生派发显式 async:true，并拒绝前台开关。
 
 import { execFile } from "node:child_process";
-import { accessSync, constants, realpathSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readSection, sectionLines } from "./routing.ts";
 
 export const TOOL_NAME = "herdr_loop";
-/** 固定二进制：装机版本路径，不经 PATH 解析，避免被同名程序替换。 */
-export const HC_BIN = "C:\\Users\\smart\\AppData\\Local\\Programs\\herdr-core\\hc.exe";
-export const HERDR_APP_BIN = "C:\\Users\\smart\\AppData\\Local\\Programs\\herdr-app\\herdr-app.exe";
-/** 运行 Pi 的 node（scoop 稳定入口，随升级切换目标）。 */
-export const NODE_BIN = "C:\\Users\\smart\\scoop\\apps\\nodejs\\current\\node.exe";
-/** Pi 托管安装启动器：等价于 pi.cmd 内部调用，避开 node 查找。 */
-export const PI_LAUNCHER = "C:\\Users\\smart\\.pi\\agent\\bin\\pi-launcher.js";
-/** 固定 peer 启动器：只设 PI_LOOP_ROLE=peer，不解释任务正文。 */
-export const PEER_WRAPPER =
-  "C:\\Users\\smart\\Documents\\github\\dotfiles\\win\\pi\\agent\\extensions\\pi-orchestrator-herdr\\peer-launch.mjs";
-export const DEFAULT_MODEL = "magpie/group/deepseek-flash";
-export const THINKING = ["low", "high", "max"] as const;
-export const ACTIONS = ["context", "status", "dispatch", "followup", "rename"] as const;
-
-/** 本机终端地址（`t7g`）；不带机器前缀：本工具只驱动本机。 */
-export const LOCAL_ADDRESS = /^t[0-9a-z]+$/;
-/** peer 地址：本机或已知机器前缀都接受（`panpc/t7`）。 */
-export const PEER_ADDRESS = /^[a-z0-9][a-z0-9._-]*\/t[0-9a-z]+$/;
-
+export const ACTIONS = ["rename", "context", "dispatch", "status", "followup", "stop"] as const;
+export const DEFAULT_SESSION_NAME = "🧭 Herdr 主会话";
 export const MAX_TASK_CHARS = 8000;
 export const MAX_FOLLOWUP_CHARS = 2000;
-export const MAX_ROLE_CHARS = 60;
+export const MAX_AGENT_CHARS = 60;
+export const MAX_LABEL_CHARS = 80;
 export const MAX_NAME_CHARS = 60;
-export const TIMEOUTS = { identity: 20000, status: 20000, dispatch: 60000, followup: 30000, rename: 20000 };
+export const GATE_CHANNEL = "pi-orchestrator:herdr-gate";
+
+/** 本机 hc 固定路径（不经 PATH 解析）与固定 pi 程序名。 */
+export const HC_BIN = "C:/Users/smart/AppData/Local/Programs/herdr-core/hc.exe";
+export const PI_PROGRAM = "pi";
+/** 本机终端地址形态（只驱动本机）；`HC_TERMINAL_ID` 用来挂父子关系。 */
+export const LOCAL_ADDRESS = /^t[0-9a-z]+$/;
+/** hc run --name 的技术名：1–32 位 a-z0-9-_。 */
+export const HC_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/** 各 hc 子命令的 execFile 默认超时（毫秒）。 */
+export const HC_TIMEOUTS = { dispatch: 60000, get: 20000, send: 30000, kill: 30000, interrupt: 20000 };
 
 /** herdr-loop 技能里的固定标记段：Herdr 侧唯一的规则来源。 */
 export const ROUTING_SKILL = ["skills", "herdr-loop", "SKILL.md"] as const;
@@ -68,14 +61,52 @@ export const ROUTING_BEGIN = "<!-- pi-orchestrator:herdr-routing:begin -->";
 export const ROUTING_END = "<!-- pi-orchestrator:herdr-routing:end -->";
 export const MAX_ROUTING_CHARS = 1200;
 
-const SEP = "｜";
+const CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const TASK_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const FOLLOWUP_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
 
-export type Thinking = (typeof THINKING)[number];
+/** 原生 pi-subagents 启动类工具：rename → context 未完成前由 tool_call 启动门拦截。 */
+export const NATIVE_GATE_TOOLS = new Set<string>([
+  "subagent",
+  "subagent_workflow",
+  "subagent_launch",
+]);
+
+/** peer / 子代理 / 桥进程禁止递归派发或调用 loop 的工具。 */
+export const RECURSIVE_DISPATCH_TOOLS = new Set<string>([
+  "subagent",
+  "subagent_workflow",
+  "subagent_launch",
+  "subagent_schedule",
+  "subagent_refine",
+  "subagent_project",
+  "herdr_loop",
+  "rex_loop",
+]);
+
+const SUBAGENT_WORKFLOW_TOOL = "subagent_workflow";
+const SUBAGENT_LAUNCH_TOOL = "subagent_launch";
+const ASYNC_FIELD = "async";
+const CLARIFY_FIELD = "clarify";
+const FOREGROUND_ONLY_FIELD = "foregroundOnly";
+
 export type Action = (typeof ACTIONS)[number];
+export type ProcessIdentity = "main" | "child" | "peer" | "bridge";
 
-/** Herdr 环境：只有本机终端地址。Rex 会话另算，由 index.ts 分开判定。 */
+/**
+ * 身份判定只看进程环境：不是子代理/子进程、不是 peer、不是上游桥子进程。
+ * 交互主会话由工具调用 ctx.mode 与 index.ts 的注入时机进一步限定。
+ */
+export function processIdentity(env: Record<string, string | undefined> = process.env): ProcessIdentity {
+  if (env.PI_LOOP_ROLE === "peer") return "peer";
+  if (env.PI_SUBAGENTS_HERDR_BRIDGE === "1") return "bridge";
+  if (env.PI_SUBAGENT_CHILD === "1" || env.PI_ORCHESTRATOR_CHILD === "1") return "child";
+  return "main";
+}
+
 export function isHerdrSession(env: Record<string, string | undefined> = process.env): boolean {
-  return LOCAL_ADDRESS.test(String(env.HC_TERMINAL_ID ?? "").trim());
+  return processIdentity(env) === "main";
 }
 
 /**
@@ -93,33 +124,31 @@ export function routingPathFor(env: Record<string, string | undefined> = process
   return join(agentDir(env), ...ROUTING_SKILL);
 }
 
-export function isLocalAddress(value: unknown): value is string {
-  return typeof value === "string" && LOCAL_ADDRESS.test(value);
-}
-
-export function isPeerAddress(value: unknown): value is string {
-  return typeof value === "string" && (LOCAL_ADDRESS.test(value) || PEER_ADDRESS.test(value));
-}
-
-/** 一行、无控制字符、长度受限的职责摘要；会成为 Pi 会话显示名。 */
-export function checkRole(value: unknown): string {
+/** rename 名称：一行、无控制字符、长度受限；它就是当前 Pi 会话显示名。 */
+export function checkDisplayName(value: unknown): string {
   const text = String(value ?? "").trim();
-  if (!text) throw new Error("缺少 role（职责摘要）");
-  if (text.length > MAX_ROLE_CHARS) throw new Error(`role 过长（${text.length} > ${MAX_ROLE_CHARS}）`);
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(text)) throw new Error("role 不可包含控制字符或换行");
-  if (text.includes(SEP)) throw new Error(`role 不可包含 ${SEP}`);
+  if (!text) throw new Error("缺少 name（当前 Pi 会话的新名称）");
+  if (text.length > MAX_NAME_CHARS) throw new Error(`name 过长（${text.length} > ${MAX_NAME_CHARS}）`);
+  if (CONTROL_RE.test(text)) throw new Error("name 不可包含控制字符或换行");
+  if (text.startsWith("-")) throw new Error("name 不能以 - 开头");
   return text;
 }
 
-/** rename 名称：一行、无控制字符、长度受限；它就是 tab 与 Pi 会话显示名。 */
-export function checkDisplayName(value: unknown): string {
+/** dispatch 的 agent 名：一行、无控制字符、长度受限。 */
+export function checkAgent(value: unknown): string {
   const text = String(value ?? "").trim();
-  if (!text) throw new Error("缺少 name（tab 与 Pi 会话的新名称）");
-  if (text.length > MAX_NAME_CHARS) throw new Error(`name 过长（${text.length} > ${MAX_NAME_CHARS}）`);
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(text)) throw new Error("name 不可包含控制字符或换行");
-  if (text.startsWith("-")) throw new Error("name 不能以 - 开头：会被当成命令行旗标");
+  if (!text) throw new Error("缺少 agent（任务角色/代理名）");
+  if (text.length > MAX_AGENT_CHARS) throw new Error(`agent 过长（${text.length} > ${MAX_AGENT_CHARS}）`);
+  if (CONTROL_RE.test(text)) throw new Error("agent 不可包含控制字符或换行");
+  return text;
+}
+
+/** dispatch 的 label：1–80 字符、一行、无控制字符。 */
+export function checkLabel(value: unknown): string {
+  const text = String(value ?? "").trim();
+  if (!text) throw new Error("缺少 label（任务显示名摘要，1–80 字符）");
+  if (text.length > MAX_LABEL_CHARS) throw new Error(`label 过长（${text.length} > ${MAX_LABEL_CHARS}）`);
+  if (CONTROL_RE.test(text)) throw new Error("label 不可包含控制字符或换行");
   return text;
 }
 
@@ -132,35 +161,47 @@ export function checkTaskId(value: unknown): string {
   return text;
 }
 
-export function checkAttemptId(value: unknown): string {
-  const text = value === undefined || value === "" ? "A1" : String(value).trim();
-  if (!/^[A-Za-z0-9._-]{1,40}$/.test(text)) {
-    throw new Error("attemptId 只允许字母、数字、点、下划线、连字符（1–40 字符）");
-  }
+export function checkRunId(value: unknown): string {
+  const text = String(value ?? "").trim();
+  if (!text) throw new Error("缺少 runId（hc 句柄或名称）");
+  if (!RUN_ID_RE.test(text)) throw new Error("runId 只允许字母、数字、点、下划线、连字符、冒号（1–96 字符）");
   return text;
 }
 
-/** 首任务正文：原样放进启动参数，长度与控制字符受限，拒绝 Pi 会当成附件的前缀。 */
+/** 首任务正文：长度与控制字符受限，拒绝 Pi 会当成附件的前缀。 */
 export function checkTask(value: unknown): string {
   const text = String(value ?? "");
   if (!text.trim()) throw new Error("缺少 task（首任务正文）");
   if (text.length > MAX_TASK_CHARS) throw new Error(`task 过长（${text.length} > ${MAX_TASK_CHARS}）`);
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) throw new Error("task 不可包含 NUL/ESC 等控制字符");
+  if (TASK_CONTROL_RE.test(text)) throw new Error("task 不可包含 NUL/ESC 等控制字符");
   if (text.trimStart().startsWith("@")) throw new Error("task 不能以 @ 开头：Pi 会当成附件，任务会丢失");
   return text;
 }
 
-export function checkThinking(value: unknown): Thinking {
-  const level = value === undefined || value === "" ? "low" : String(value);
-  if (!(THINKING as readonly string[]).includes(level)) throw new Error(`thinking 只能是 ${THINKING.join(" / ")}`);
-  return level as Thinking;
+/** 可选 timeoutMs：省略/空表示不设；传了必须是正整数毫秒，hc 模式转成 wait 秒数。 */
+export function checkTimeoutMs(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw new Error("timeoutMs 必须是正整数（毫秒）；省略表示不等待/使用默认");
+  }
+  return value;
 }
 
-export function checkModel(value: unknown): string {
-  const model = value === undefined || value === "" ? DEFAULT_MODEL : String(value);
-  if (!/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/.test(model)) throw new Error("model 只允许 provider/model 形式");
-  return model;
+/** `hc run --name` 技术名：1–32 位 a-z0-9-_，字母数字开头；非 ASCII 名退回固定值。 */
+export function hcName(value: string): string {
+  const base = String(value)
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .slice(0, 32)
+    .replace(/[-_]+$/, "");
+  return base || "worker";
+}
+
+/** timeoutMs 转 hc --timeout（秒，向上取整，至少 1 秒）。 */
+export function waitSeconds(timeoutMs: number | undefined): number | undefined {
+  if (timeoutMs === undefined) return undefined;
+  return Math.max(1, Math.ceil(timeoutMs / 1000));
 }
 
 /** 跟进正文：一段文字，不是命令；拒绝会被接收方当成斜杠命令或附件的前缀。 */
@@ -168,62 +209,66 @@ export function checkFollowupText(value: unknown): string {
   const text = String(value ?? "");
   if (!text.trim()) throw new Error("缺少 text（跟进正文）");
   if (text.length > MAX_FOLLOWUP_CHARS) throw new Error(`text 过长（${text.length} > ${MAX_FOLLOWUP_CHARS}）`);
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) throw new Error("text 不可包含 NUL/ESC 等控制字符");
+  if (FOLLOWUP_CONTROL_RE.test(text)) throw new Error("text 不可包含 NUL/ESC 等控制字符");
   if (/^\s*[/!@#]/.test(text)) throw new Error("text 不能以 / ! @ # 开头：接收方会当成命令、附件或变量");
   return text;
 }
 
-/** `hc run --name` 的技术名：1–32 位 a-z0-9-_，字母数字开头；非 ASCII 名退回固定值。 */
-export function hcName(value: string): string {
-  const base = String(value)
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^[-_]+/, "")
-    .replace(/[-_]+$/, "")
-    .slice(0, 32);
-  return base || "peer";
-}
-
-export function slug(value: string): string {
-  return (
-    String(value)
-      .replace(/[^\p{L}\p{N}._-]+/gu, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 40) || "peer"
-  );
-}
-
-/**
- * taskDir：任意真实可访问的绝对目录，不绑定项目也不设白名单根（与 mac 版同策）。
- * 拒绝相对路径、不可解析路径、非目录、含控制字符与不可读/不可进入的目录。
- */
-export function resolveTaskDir(value: unknown): string {
+/** 目录输入：绝对、存在、是目录。 */
+function resolveExistingDir(value: unknown, field: string): string {
   const raw = String(value ?? "").trim();
-  if (!raw) throw new Error("缺少 taskDir（peer 绝对工作目录）");
-  if (!isAbsolute(raw)) throw new Error("taskDir 必须是绝对路径");
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(raw)) throw new Error("taskDir 不可包含控制字符");
-  let real: string;
+  if (!raw) throw new Error(`缺少 ${field}（绝对目录）`);
+  if (!isAbsolute(raw)) throw new Error(`${field} 必须是绝对路径`);
+  if (CONTROL_RE.test(raw)) throw new Error(`${field} 不可包含控制字符`);
+  let info;
   try {
-    real = realpathSync(resolve(raw));
+    info = statSync(raw);
   } catch {
-    throw new Error("taskDir 不存在或不可解析");
+    throw new Error(`${field} 不存在或不可访问`);
   }
-  if (!statSync(real).isDirectory()) throw new Error("taskDir 不是目录");
-  try {
-    accessSync(real, constants.R_OK | constants.X_OK);
-  } catch {
-    throw new Error("taskDir 不可读或不可进入");
-  }
-  return real;
+  if (!info.isDirectory()) throw new Error(`${field} 不是目录`);
+  return resolve(raw);
 }
 
-/** 子进程根本没起来（hc 自身缺失）：确定未创建，可修正环境后重试。 */
-export const NOT_STARTED_CODES = new Set(["ENOENT", "EACCES", "ENOEXEC", "ENOTDIR", "EPERM", "E2BIG", "EINVAL"]);
+export function resolveTaskDir(value: unknown): string {
+  return resolveExistingDir(value, "taskDir");
+}
 
-/** hc 报告「确实没创建」的错误类型：name_taken / spawn_failed 都是 precheck 结果。 */
-export const NOT_CREATED_ERROR_KINDS = new Set(["name_taken", "spawn_failed", "invalid", "bad_argument", "not_found"]);
+export function resolveCwd(value: unknown): string {
+  return resolveExistingDir(value, "cwd");
+}
+
+export type ToolResult = {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  [key: string]: unknown;
+};
+
+export type HerdrGateState = {
+  version: 1;
+  renamed: boolean;
+  contextReady: boolean;
+  ready: boolean;
+  code?: string;
+  error?: string;
+  at: string;
+};
+
+export type HerdrParams = {
+  action?: unknown;
+  name?: unknown;
+  agent?: unknown;
+  task?: unknown;
+  taskId?: unknown;
+  taskDir?: unknown;
+  cwd?: unknown;
+  label?: unknown;
+  timeoutMs?: unknown;
+  runId?: unknown;
+  text?: unknown;
+  interrupt?: unknown;
+};
 
 export type ExecOk = { ok: true; stdout: string; stderr: string };
 export type ExecFail = { ok: false; code: string | number | null; stdout: string; stderr: string; timedOut: boolean };
@@ -234,25 +279,32 @@ export type ExecFn = (
   opts?: { timeout?: number; signal?: AbortSignal },
 ) => Promise<ExecResult>;
 
-/** execFile 包装：命令与参数都走数组，永不经过 shell；stdout/stderr 分开返回。 */
+/** execFile 包装：固定二进制 + 参数数组，永不经过 shell。 */
 export const execFileExec: ExecFn = (cmd, args, opts = {}) =>
   new Promise<ExecResult>((done) => {
     execFile(
       cmd,
       args,
       {
-        timeout: opts.timeout ?? 15000,
+        timeout: opts.timeout ?? 20000,
         maxBuffer: 4 * 1024 * 1024,
         signal: opts.signal,
         encoding: "utf8",
         env: process.env,
+        windowsHide: true,
       },
       (error, stdout, stderr) => {
         const out = String(stdout ?? "");
         const err = String(stderr ?? "");
         if (error) {
           const failure = error as NodeJS.ErrnoException & { killed?: boolean };
-          done({ ok: false, code: failure.code ?? null, stdout: out, stderr: err, timedOut: Boolean(failure.killed) });
+          done({
+            ok: false,
+            code: failure.code ?? null,
+            stdout: out,
+            stderr: err,
+            timedOut: Boolean(failure.killed),
+          });
           return;
         }
         done({ ok: true, stdout: out, stderr: err });
@@ -260,47 +312,47 @@ export const execFileExec: ExecFn = (cmd, args, opts = {}) =>
     );
   });
 
-export type ToolResult = {
-  ok: boolean;
-  code?: string;
-  error?: string;
-  instruction?: string;
-  [key: string]: unknown;
-};
-
-export type HerdrParams = {
-  action: Action;
-  role?: string;
-  task?: string;
-  taskId?: string;
-  attemptId?: string;
-  thinking?: string;
-  model?: string;
-  taskDir?: string;
-  terminal?: string;
-  text?: string;
-  name?: string;
-};
-
 export type HerdrRuntimeOptions = {
-  exec?: ExecFn;
   env?: Record<string, string | undefined>;
+  exec?: ExecFn;
   hcBin?: string;
-  appBin?: string;
-  nodeBin?: string;
-  piLauncher?: string;
-  peerWrapper?: string;
-  /** 派发前的固定文件核对；测试可注入。默认 statSync。 */
-  existsFile?: (path: string) => boolean;
-  model?: string;
+  piProgram?: string;
+  getSessionName?: () => string | undefined;
+  setSessionName?: (name: string) => void;
+  cwd?: () => string;
+  emitGate?: (gate: HerdrGateState) => void;
   routingPath?: string;
-  /** 双环境冲突探针：由入口注入，命中时只允许 context/status。 */
   conflict?: () => boolean;
   readFile?: (path: string) => string;
   stat?: (path: string) => { mtimeMs: number; size: number };
-  /** rename 成功后同步命名本 Pi 会话；由入口注入，未注入时只改 tab。 */
-  namePiSession?: (name: string) => void;
   now?: () => Date;
+};
+
+type RunRecord = {
+  handle: string;
+  name: string;
+  childSessionName: string;
+  taskId: string;
+  taskDir: string;
+  cwd: string;
+  label: string;
+  agent: string;
+  startedAt: string;
+};
+
+type UnknownState = {
+  name: string;
+  childSessionName: string;
+  handle?: string;
+  taskId: string;
+  taskDir: string;
+  cwd: string;
+  label: string;
+  agent: string;
+  startedAt: string;
+  reason: string;
+  detail?: string;
+  at: string;
 };
 
 const fail = (code: string, error: string, extra: Record<string, unknown> = {}): ToolResult => ({
@@ -310,635 +362,962 @@ const fail = (code: string, error: string, extra: Record<string, unknown> = {}):
   ...extra,
 });
 
-type PeerRecord = {
-  address: string;
-  name: string;
-  role: string;
-  task_id: string;
-  attempt_id: string;
-  report: string;
-  receipt: string;
-  created_at: string;
-};
+const NOT_STARTED_CODES = new Set(["ENOENT", "EACCES", "ENOEXEC", "ENOTDIR", "EPERM", "E2BIG", "EINVAL"]);
+const NOT_CREATED_KINDS = new Set(["name_taken", "spawn_failed", "invalid", "bad_argument", "not_found"]);
+const LOST_KINDS = new Set(["not_found", "terminal_not_found", "no_such_terminal", "gone", "unknown_terminal"]);
 
-type AppTerminal = { terminal: string; pane?: string | null; tab_id: string; tab_name?: string | null; space_id: string; space_name?: string | null; app?: string | null; status?: string | null };
+function errorMessage(error: unknown): string {
+  return String((error as Error)?.message ?? error);
+}
+
+function parseJson(text: string): { ok: true; value: any } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(String(text ?? "").trim()) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function extractTerminal(value: any): {
+  address?: string;
+  name?: string;
+  parent?: string | null;
+  state?: string;
+  cwd?: string;
+  root: any;
+} {
+  const root = value && typeof value === "object" && value.terminal && typeof value.terminal === "object" ? value.terminal : value;
+  const bag = root && typeof root === "object" ? root : {};
+  const address =
+    typeof bag.address === "string"
+      ? bag.address
+      : typeof bag.handle === "string"
+        ? bag.handle
+        : typeof bag.terminal === "string"
+          ? bag.terminal
+          : undefined;
+  return {
+    ...(address ? { address } : {}),
+    ...(typeof bag.name === "string" ? { name: bag.name } : {}),
+    ...(bag.parent === null || typeof bag.parent === "string" ? { parent: bag.parent } : {}),
+    ...(typeof bag.state === "string" ? { state: bag.state } : {}),
+    ...(typeof bag.cwd === "string" ? { cwd: bag.cwd } : {}),
+    root: bag,
+  };
+}
+
+function errorKindOf(parsed: { ok: true; value: any } | { ok: false }): string {
+  if (!parsed.ok) return "";
+  const value = parsed.value;
+  const bag = value && typeof value === "object" && value.error && typeof value.error === "object" ? value.error : value;
+  return bag && typeof bag === "object" && typeof bag.kind === "string" ? bag.kind : "";
+}
+
+function errorDetailOf(parsed: { ok: true; value: any } | { ok: false }, out: ExecResult): string {
+  if (parsed.ok) {
+    const value = parsed.value;
+    const bag = value && typeof value === "object" && value.error && typeof value.error === "object" ? value.error : value;
+    if (bag && typeof bag === "object" && typeof bag.message === "string" && bag.message) return bag.message;
+  }
+  const text = (out.ok ? out.stderr : out.stderr || out.stdout || "").trim();
+  return text.slice(0, 200);
+}
+
+/** `subagent_workflow({ validate: true })` 只校验脚本、不启动任何子代理。 */
+export function isWorkflowValidation(input: unknown): boolean {
+  return Boolean(input) && typeof input === "object" && (input as Record<string, unknown>).validate === true;
+}
+
+/** 调用是否明确要求前台执行：顶层 async:false，或 clarify/foregroundOnly，或 options.async:false。 */
+export function requestsForeground(input: unknown): boolean {
+  if (!input || typeof input !== "object") return false;
+  const record = input as Record<string, unknown>;
+  if (record[ASYNC_FIELD] === false) return true;
+  if (record[CLARIFY_FIELD] === true || record[FOREGROUND_ONLY_FIELD] === true) return true;
+  const options = record.options;
+  return Boolean(options) && typeof options === "object" && (options as Record<string, unknown>)[ASYNC_FIELD] === false;
+}
+
+/** 只认顶层显式 async:true：pi-subagents 0.91 的默认值来自 agent/config，tool_call 入参不可见。 */
+export function requestsExplicitBackground(input: unknown): boolean {
+  if (!input || typeof input !== "object") return false;
+  return (input as Record<string, unknown>)[ASYNC_FIELD] === true;
+}
 
 export function createHerdrRuntime(options: HerdrRuntimeOptions = {}) {
-  const exec = options.exec ?? execFileExec;
   const env = options.env ?? (process.env as Record<string, string | undefined>);
+  const runCmd = options.exec ?? execFileExec;
   const hcBin = options.hcBin ?? HC_BIN;
-  const appBin = options.appBin ?? HERDR_APP_BIN;
-  const nodeBin = options.nodeBin ?? NODE_BIN;
-  const piLauncher = options.piLauncher ?? PI_LAUNCHER;
-  const peerWrapper = options.peerWrapper ?? PEER_WRAPPER;
-  const existsFile =
-    options.existsFile ??
-    ((path: string) => {
-      try {
-        return statSync(path).isFile();
-      } catch {
-        return false;
-      }
-    });
-  const model = options.model ?? DEFAULT_MODEL;
-  const conflict = options.conflict;
-  const readFile = options.readFile;
-  const stat = options.stat;
-  const namePiSession = options.namePiSession;
+  const piProgram = options.piProgram ?? PI_PROGRAM;
   const now = options.now ?? (() => new Date());
 
-  // 本次已确认创建的 peer；只由 dispatch 成功后写入。
   const state = {
-    peers: new Map<string, PeerRecord>(),
-    unknown: null as null | { code: string; name: string; detail?: string; at: string },
+    renamed: false,
+    contextReady: false,
+    renameError: null as null | { code: string; error: string; at: string },
+    contextError: null as null | { code: string; error: string; at: string },
+    contextTaskDir: null as string | null,
+    runs: new Map<string, RunRecord>(),
+    order: [] as RunRecord[],
+    unknown: null as UnknownState | null,
   };
 
-  const role = () => String(env.PI_LOOP_ROLE ?? "").trim();
+  const role = () => processIdentity(env);
   const mainAddress = () => String(env.HC_TERMINAL_ID ?? "").trim();
 
+  function registered(): RunRecord[] {
+    return state.order.map((record) => ({ ...record }));
+  }
+
+  function findRecord(target: string): RunRecord | undefined {
+    return state.runs.get(target) ?? state.order.find((record) => record.name === target);
+  }
+
   function reset() {
-    state.peers.clear();
+    state.renamed = false;
+    state.contextReady = false;
+    state.renameError = null;
+    state.contextError = null;
+    state.contextTaskDir = null;
+    state.runs.clear();
+    state.order = [];
     state.unknown = null;
   }
 
-  function registered() {
-    return [...state.peers.values()].map((peer) => ({ ...peer }));
-  }
-
-  function parseJson(text: string): { ok: true; value: any } | { ok: false } {
+  function emitGate(code?: string, error?: string) {
+    const ready = state.renamed && state.contextReady;
+    const gate: HerdrGateState = {
+      version: 1,
+      renamed: state.renamed,
+      contextReady: state.contextReady,
+      ready,
+      ...(code ? { code } : {}),
+      ...(error ? { error } : {}),
+      at: now().toISOString(),
+    };
     try {
-      return { ok: true, value: JSON.parse(String(text ?? "").trim()) };
+      options.emitGate?.(gate);
     } catch {
-      return { ok: false };
+      // 事件总线不可用时不改变本地门状态；动作仍按本地状态 fail-closed。
     }
+    return gate;
   }
 
-  /** hc 的 JSON 输出；失败时带上 hc 的错误 kind，便于区分「没创建」与「结果未知」。 */
-  async function hcCall(args: string[], timeout: number, signal?: AbortSignal) {
-    const out = await exec(hcBin, args, { timeout, signal });
-    const parsed = parseJson(out.ok ? out.stdout : out.stderr);
-    return { out, kind: parsed.ok ? String(parsed.value?.error?.kind ?? "") : "" };
+  function resetGate(code = "rename-required", error?: string) {
+    state.renamed = false;
+    state.contextReady = false;
+    state.renameError = null;
+    state.contextError = null;
+    emitGate(code, error);
   }
 
-  async function appTerminals(signal?: AbortSignal) {
-    const out = await exec(appBin, ["ls"], { timeout: TIMEOUTS.identity, signal });
-    if (!out.ok) return { ok: false as const, code: "app-unavailable", detail: `herdr-app ls 失败（${out.code ?? "error"}）` };
-    const parsed = parseJson(out.stdout);
-    if (!parsed.ok) return { ok: false as const, code: "protocol-error", detail: "herdr-app ls 输出不是 JSON" };
-    const list: AppTerminal[] = [];
-    for (const space of Array.isArray(parsed.value?.spaces) ? parsed.value.spaces : []) {
-      for (const tab of Array.isArray(space?.tabs) ? space.tabs : []) {
-        for (const term of Array.isArray(tab?.terminals) ? tab.terminals : []) {
-          list.push({
-            terminal: String(term?.terminal ?? ""),
-            pane: typeof term?.pane === "string" ? term.pane : null,
-            tab_id: String(tab?.id ?? ""),
-            tab_name: typeof tab?.name === "string" ? tab.name : null,
-            space_id: String(space?.id ?? ""),
-            space_name: typeof space?.name === "string" ? space.name : null,
-            app: typeof term?.app === "string" ? term.app : null,
-            status: typeof term?.status === "string" ? term.status : null,
-          });
-        }
+  function lockGate(code: string, error: string) {
+    state.renamed = false;
+    state.contextReady = false;
+    state.contextError = { code, error, at: now().toISOString() };
+    emitGate(code, error);
+  }
+
+  /** 新用户任务/重载/切换后重新门控；custom 通知与工具续轮不触发。 */
+  function onBeforeAgentStart(event: { messageType?: unknown } | undefined, ctx: unknown): boolean {
+    const mode = (ctx as { mode?: unknown } | undefined)?.mode;
+    if (event?.messageType !== "user" || mode !== "tui") return false;
+    resetGate("rename-required", "新的用户任务：先 rename 再 context");
+    return true;
+  }
+
+  function sessionStart(event: { reason?: string } | undefined, _ctx: unknown) {
+    if (event?.reason === "new") {
+      state.runs.clear();
+      state.order = [];
+      state.unknown = null;
+    }
+    resetGate("rename-required", "会话启动/重载/切换后重新执行 rename → context");
+    return { ok: true, reason: event?.reason ?? "startup" };
+  }
+
+  function sessionTree(_ctx: unknown) {
+    resetGate("rename-required", "会话分支切换后重新执行 rename → context");
+    return { ok: true, reason: "tree" };
+  }
+
+  const renameBlock = (code: string, error: string, extra: Record<string, unknown> = {}) => {
+    state.renamed = false;
+    state.contextReady = false;
+    state.renameError = { code, error, at: now().toISOString() };
+    emitGate(code, error);
+    return fail(code, error, { ...extra, blocked: true, rename_failed: true });
+  };
+
+  function renameOpened(name: string, extra: Record<string, unknown>): ToolResult {
+    state.renamed = true;
+    state.contextReady = false;
+    state.renameError = null;
+    state.contextError = null;
+    emitGate("context-required", "rename 已成功，继续 context 后才能派发");
+    return { ok: true, code: "ok", renamed: true, name, ...extra };
+  }
+
+  async function actionRename(params: HerdrParams): Promise<ToolResult> {
+    const getter = options.getSessionName;
+    const setter = options.setSessionName;
+    if (typeof getter !== "function" || typeof setter !== "function") {
+      return renameBlock("rename-failed", "当前 Pi 会话不支持 getSessionName/setSessionName，无法确认改名");
+    }
+    let currentRaw: string | undefined;
+    try {
+      currentRaw = getter();
+    } catch (error) {
+      return renameBlock("rename-failed", `读取当前 Pi 会话名失败：${errorMessage(error).slice(0, 200)}`);
+    }
+    const current = typeof currentRaw === "string" ? currentRaw : "";
+    let target: string;
+    if (params.name !== undefined) {
+      try {
+        target = checkDisplayName(params.name);
+      } catch (error) {
+        return renameBlock("invalid-input", errorMessage(error));
+      }
+    } else {
+      // 省略 name：非空原名（含人工名）保持不变；空名用默认会话名。
+      target = current.trim() ? current : DEFAULT_SESSION_NAME;
+    }
+
+    // 同名幂等：不写入，直接算成功。
+    if (current === target) {
+      return renameOpened(target, { changed: false, preserved: true });
+    }
+
+    try {
+      setter(target);
+    } catch (error) {
+      return renameBlock("rename-failed", `setSessionName 失败：${errorMessage(error).slice(0, 200)}`, {
+        before: current,
+        requested: target,
+      });
+    }
+    let after: string | undefined;
+    try {
+      after = getter();
+    } catch (error) {
+      return renameBlock("rename-unverified", `改名后无法读取会话名：${errorMessage(error).slice(0, 200)}`, {
+        before: current,
+        requested: target,
+      });
+    }
+    if (after !== target) {
+      return renameBlock(
+        "rename-unverified",
+        `改名未确认：当前 Pi 会话名 ${JSON.stringify(after)} ≠ 请求 ${JSON.stringify(target)}`,
+        { before: current, requested: target },
+      );
+    }
+    return renameOpened(target, { changed: true, preserved: false, before: current || null });
+  }
+
+  function actionContext(params: HerdrParams, opts: { ctx?: unknown }): ToolResult {
+    let taskInfo: Record<string, unknown> | undefined;
+    if (params.taskDir !== undefined) {
+      try {
+        taskInfo = { ok: true, path: resolveTaskDir(params.taskDir) };
+      } catch (error) {
+        const message = errorMessage(error);
+        lockGate("invalid-input", `context 任务目录非法：${message}`);
+        return fail("invalid-input", `context 任务目录非法：${message}`, {
+          blocked: true,
+          context_failed: true,
+          context_ready: false,
+          task_dir: { ok: false, error: message },
+        });
       }
     }
-    return { ok: true as const, value: list };
-  }
-
-  /**
-   * 坐标核验：HC_TERMINAL_ID 必须同时对上 app 的 pane/tab/space 与 hc 记录的
-   * address/state/herdr.tab/herdr.space。任一不符或出现重复命中就停。
-   */
-  async function identity(signal?: AbortSignal) {
-    const address = mainAddress();
-    if (!isLocalAddress(address)) {
-      return fail("no-terminal", "HC_TERMINAL_ID 缺失或不是本机终端地址；herdr_loop 只在 hc 终端内可用");
+    state.contextTaskDir = taskInfo ? String(taskInfo.path) : null;
+    let name: string | null = null;
+    if (typeof options.getSessionName === "function") {
+      try {
+        const raw = options.getSessionName();
+        name = typeof raw === "string" ? raw : null;
+      } catch {
+        name = null;
+      }
     }
-    const app = await appTerminals(signal);
-    if (!app.ok) return fail(app.code, app.detail);
-    const hits = app.value.filter((term) => term.terminal === address);
-    if (hits.length !== 1) {
-      return fail("identity-mismatch", `herdr-app ls 中 ${address} 命中 ${hits.length} 次（应为 1 次）；停止，不猜目标`);
-    }
-    const term = hits[0];
-    if (!term.pane) {
-      return fail("no-pane", `${address} 在 herdr-app 中没有 pane；先确认本终端是可见 tab，再重试`);
-    }
-    if (!term.tab_id || !term.space_id) {
-      return fail("identity-mismatch", `${address} 的 tab/space ID 不完整；停止`);
-    }
-    // 同一 tab 内的终端数量：多于 1 就是共享 tab，rename 只改本进程的 Pi 名。
-    const tabTerminals = app.value.filter((entry) => entry.tab_id === term.tab_id).length;
-
-    const got = await hcCall(["get", address, "--json"], TIMEOUTS.identity, signal);
-    if (!got.out.ok) {
-      return fail("status-failed", `hc get ${address} 失败（${got.out.code ?? "error"}）：${got.out.stderr.trim().slice(0, 200)}`);
-    }
-    const record = parseJson(got.out.stdout);
-    if (!record.ok) return fail("protocol-error", "hc get 输出不是 JSON");
-    const value = record.value ?? {};
-    if (value.address !== address) return fail("identity-mismatch", "hc get 的 address 与 HC_TERMINAL_ID 不一致；停止");
-    if (value.state !== "live") return fail("not-live", `本终端状态是 ${String(value.state)}，不是 live；停止`);
-    const labels = value.labels && typeof value.labels === "object" ? value.labels : {};
-    if (labels["herdr.tab"] && labels["herdr.tab"] !== term.tab_id) {
-      return fail("identity-mismatch", "hc 记录的 herdr.tab 与 herdr-app 的 tab 不一致；停止");
-    }
-    if (labels["herdr.space"] && labels["herdr.space"] !== term.space_id) {
-      return fail("identity-mismatch", "hc 记录的 herdr.space 与 herdr-app 的 space 不一致；停止");
-    }
-    if (typeof value.cwd !== "string" || !value.cwd) {
-      return fail("identity-mismatch", "hc get 没有 cwd；无法确认本终端工作目录");
-    }
-
+    const ctxCwd = (opts.ctx as { cwd?: unknown } | undefined)?.cwd;
+    const cwd = typeof ctxCwd === "string" && ctxCwd ? ctxCwd : (options.cwd?.() ?? process.cwd());
+    state.contextReady = true;
+    state.contextError = null;
+    emitGate("ok");
+    const terminalId = mainAddress();
     return {
-      ok: true as const,
-      value: {
-        address,
-        space_id: term.space_id,
-        space_name: term.space_name ?? null,
-        tab_id: term.tab_id,
-        tab_name: term.tab_name ?? null,
-        tab_terminals: tabTerminals,
-        pane: term.pane,
-        app: term.app ?? null,
-        status: value.status?.state ?? term.status ?? null,
-        cwd: value.cwd,
-        turn: typeof value.turn === "number" ? value.turn : null,
-      },
+      ok: true,
+      code: "ok",
+      name,
+      cwd,
+      renamed: state.renamed,
+      context_ready: true,
+      ready: state.renamed && state.contextReady,
+      actions: [...ACTIONS],
+      ...(terminalId ? { terminal_id: terminalId } : {}),
+      ...(taskInfo ? { task_dir: taskInfo } : {}),
     };
   }
 
-  /**
-   * 未知结果对账：只认「同名、live、parent 是本终端」的那一个，登记后解除封锁。
-   * 找不到或有歧义就保持封锁，绝不猜。
-   */
-  async function reconcile(signal?: AbortSignal) {
-    const unknown = state.unknown;
-    if (!unknown) return;
-    const got = await hcCall(["get", unknown.name, "--json"], TIMEOUTS.identity, signal);
-    if (!got.out.ok) return;
-    const parsed = parseJson(got.out.stdout);
-    if (!parsed.ok) return;
-    const value = parsed.value ?? {};
-    if (value.name !== unknown.name) return;
-    if (value.state !== "live") return;
-    if (value.parent !== mainAddress()) return;
-    if (!isLocalAddress(value.address)) return;
-    state.peers.set(value.address, {
-      address: value.address,
-      name: unknown.name,
-      role: "unknown-reconciled",
-      task_id: unknown.name,
-      attempt_id: "unknown",
-      report: "",
-      receipt: "",
-      created_at: unknown.at,
+  async function runHc(args: string[], timeout: number, signal?: AbortSignal): Promise<ExecResult> {
+    return runCmd(hcBin, args, { timeout, signal });
+  }
+
+  function unknownResult(
+    target: string | undefined,
+    reason: string,
+    detail: string,
+    extra: Record<string, unknown> = {},
+  ): ToolResult {
+    const unknown = {
+      reason,
+      ...(target ? { target } : {}),
+      at: now().toISOString(),
+      ...(detail ? { detail } : {}),
+    };
+    return fail("unknown", `hc 不可达或句柄丢失（${reason}）：${detail}`, {
+      status: "unknown",
+      ...(target ? { runId: target, handle: target } : {}),
+      unknown,
+      ...extra,
     });
+  }
+
+  function classifyFailure(
+    out: ExecResult,
+    parsed: { ok: true; value: any } | { ok: false },
+  ): "unreachable" | "timeout" | "handle-lost" | "error" {
+    if (out.ok) return "error";
+    if (out.timedOut) return "timeout";
+    if (typeof out.code === "string" && out.code) return "unreachable";
+    const kind = errorKindOf(parsed);
+    if (LOST_KINDS.has(kind) || /not.?found|no.?such|missing|gone|lost|unknown/i.test(kind)) return "handle-lost";
+    if (!parsed.ok) return "unreachable";
+    return "error";
+  }
+
+  function registerRecovered(record: RunRecord) {
+    state.order = state.order.filter((item) => item.handle !== record.handle);
+    state.order.push(record);
+    state.runs.set(record.handle, record);
+  }
+
+  async function reconcileUnknown(signal?: AbortSignal): Promise<boolean> {
+    const unknown = state.unknown;
+    if (!unknown) return false;
+    const target = unknown.handle ?? unknown.name;
+    const out = await runHc(["get", "--json", target], HC_TIMEOUTS.get, signal);
+    const parsed = parseJson(out.ok ? out.stdout : out.stderr);
+    if (!out.ok || !parsed.ok) return false;
+    const term = extractTerminal(parsed.value);
+    if (!term.address || !LOCAL_ADDRESS.test(term.address)) return false;
+    if (term.name !== unknown.name) return false;
+    if (term.parent !== mainAddress()) return false;
+    const record: RunRecord = {
+      handle: term.address,
+      name: unknown.name,
+      childSessionName: unknown.childSessionName,
+      taskId: unknown.taskId,
+      taskDir: unknown.taskDir,
+      cwd: unknown.cwd,
+      label: unknown.label,
+      agent: unknown.agent,
+      startedAt: unknown.startedAt,
+    };
+    registerRecovered(record);
     state.unknown = null;
+    return true;
   }
 
-  function peerFileStatus(path: string) {
-    if (!path) return { path: "", exists: false, bytes: 0, mtime: null };
-    try {
-      const info = statSync(path);
-      return { path, exists: true, bytes: info.size, mtime: new Date(info.mtimeMs).toISOString() };
-    } catch {
-      return { path, exists: false, bytes: 0, mtime: null };
+  async function actionDispatch(params: HerdrParams, opts: { signal?: AbortSignal }): Promise<ToolResult> {
+    if (state.unknown) {
+      return fail("duplicate-refused", "上次 hc 子终端创建结果未知（unknown）：先用 status 对账，不盲目重派", {
+        status: "unknown",
+        unknown: state.unknown,
+        retryable: false,
+      });
     }
-  }
+    let agent: string;
+    let taskText: string;
+    let taskId: string;
+    let cwd: string;
+    let taskDir: string;
+    let label: string;
+    let timeoutMs: number | undefined;
+    try {
+      agent = checkAgent(params.agent);
+      taskText = checkTask(params.task);
+      taskId = checkTaskId(params.taskId);
+      cwd = params.cwd !== undefined ? resolveCwd(params.cwd) : resolveTaskDir(params.taskDir);
+      taskDir = params.taskDir !== undefined ? resolveTaskDir(params.taskDir) : (state.contextTaskDir ?? cwd);
+      label = checkLabel(params.label);
+      timeoutMs = checkTimeoutMs(params.timeoutMs);
+    } catch (error) {
+      return fail("invalid-input", errorMessage(error));
+    }
+    const parent = mainAddress();
+    if (!LOCAL_ADDRESS.test(parent)) {
+      return fail("no-terminal", "HC_TERMINAL_ID 缺失或不是本机终端地址；无法把 hc 子终端挂到当前终端");
+    }
+    const name = hcName(taskId);
+    if (!HC_NAME_RE.test(name)) return fail("invalid-input", "无法从 taskId 生成合法 hc 名称");
+    // 子会话名与 hc 终端名一致：hc run --name 与 pi --name 用同一个派生名。
+    const childSessionName = name;
+    if (state.order.some((record) => record.name === name)) {
+      return fail("duplicate-refused", `本次已登记 hc 名称 ${name}；换 taskId，不重复创建`, {
+        registered: registered(),
+      });
+    }
 
-  async function peerView(record: PeerRecord, signal?: AbortSignal) {
-    const base = {
-      address: record.address,
-      name: record.name,
-      role: record.role,
-      task_id: record.task_id,
-      attempt_id: record.attempt_id,
-      report: peerFileStatus(record.report),
-      receipt: peerFileStatus(record.receipt),
-    };
-    const got = await hcCall(["get", record.address, "--json"], TIMEOUTS.status, signal);
-    if (!got.out.ok) return { ...base, found: false, error: `hc get 失败（${got.out.code ?? "error"}）` };
-    const parsed = parseJson(got.out.stdout);
-    if (!parsed.ok) return { ...base, found: false, error: "hc get 输出不是 JSON" };
-    const value = parsed.value ?? {};
-    return {
-      ...base,
-      found: true,
-      state: value.state ?? null,
-      status: value.status?.state ?? null,
-      app: value.status?.app ?? null,
-      turn: typeof value.turn === "number" ? value.turn : null,
-      parent_matches: value.parent === mainAddress(),
-    };
-  }
-
-  /**
-   * 固定启动前缀：hc 选项 → `--` → node → 固定 peer 启动器 → Pi 启动器 → Pi 固定参数。
-   * 启动器只做「设 PI_LOOP_ROLE=peer 并转交 argv」，任务正文永不进入任何 shell。
-   */
-  function dispatchPrefix(taskDir: string, name: string) {
-    return [
+    const args = [
       "run",
       "--bg",
       "--json",
-      "--keep",
       "--name",
       name,
       "--cwd",
-      taskDir,
+      cwd,
       "--parent",
-      mainAddress(),
+      parent,
       "--",
-      nodeBin,
-      peerWrapper,
-      piLauncher,
+      piProgram,
       "--auto-approve",
       "--name",
+      childSessionName,
+      taskText,
     ];
-  }
-
-  /** 派发前核对固定启动链：缺任一环就安全失败，不让 hc 起一个必然退出的终端。 */
-  function launchChainProblem(): string | null {
-    const chain: [string, string][] = [
-      ["hc", hcBin],
-      ["node", nodeBin],
-      ["peer 启动器", peerWrapper],
-      ["Pi 启动器", piLauncher],
-    ];
-    for (const [label, path] of chain) {
-      if (!existsFile(path)) return `${label} 缺失或不是文件：${path}`;
-    }
-    return null;
-  }
-
-  /** 首任务正文 + 固定回报要求：peer 就知道写哪里、回报给谁、不许再派发。 */
-  function dispatchMessage(task: string, info: { taskId: string; attemptId: string; report: string; receipt: string }) {
-    return (
-      `${task}\n\n` +
-      `回报要求（固定）：先建好 ${dirname(info.receipt)}/ 目录（如不存在），完成后把结论、证据与验证输出写入 ${info.report}，` +
-      `再原子写入回执 ${info.receipt}（含 taskId="${info.taskId}"、attemptId="${info.attemptId}"、status、reportPath）。` +
-      `随后执行 hc send ${mainAddress()} "子代理回报${SEP}${info.taskId}${SEP}完成/受阻/失败${SEP}<简短摘要>${SEP}${info.report}"。` +
-      `正常结束保持存活等下一轮；你是 peer：不要再派发子代理或 loop 工具，也不要改主终端。`
-    );
-  }
-
-  /** 只读当前 tab 名：rename 改前改后都用同一条固定 `herdr-app ls`，不信任命令输出。 */
-  async function currentTabName(tabId: string, signal?: AbortSignal): Promise<string | null> {
-    const app = await appTerminals(signal);
-    if (!app.ok) return null;
-    const hit = app.value.find((entry) => entry.tab_id === tabId);
-    return hit ? hit.tab_name ?? null : null;
-  }
-
-  /**
-   * 只改 identity 所在 tab 与自身 Pi 会话名：目标固定取 identity()，不接受调用方指定 tab/终端。
-   * 共享 tab（同 tab 多于一个终端）只改 Pi 名，不动 tab；技术 ID 与终端都不重建。
-   */
-  async function actionRename(params: HerdrParams, signal?: AbortSignal) {
-    if (role() === "peer") return fail("peer-no-rename", "PI_LOOP_ROLE=peer：peer 只改自己的 Pi session 名，不改主 tab");
-    let name: string;
+    const startedAt = now().toISOString();
+    let out: ExecResult;
     try {
-      name = checkDisplayName(params.name);
+      out = await runHc(args, HC_TIMEOUTS.dispatch, opts.signal);
     } catch (error) {
-      return fail("invalid-params", (error as Error).message);
+      return fail("hc-unavailable", `hc.exe 调用抛出：${errorMessage(error).slice(0, 200)}`, { retryable: true });
     }
-    const id = await identity(signal);
-    if (!id.ok) return id;
-    const { tab_id, tab_name, tab_terminals } = id.value;
-    const shared = tab_terminals > 1;
-    const before = tab_name ?? null;
-    let changed = false;
-
-    if (!shared && before !== name) {
-      const out = await exec(appBin, ["do", "tab.rename", "--id", tab_id, "--name", name], {
-        timeout: TIMEOUTS.rename,
-        signal,
-      });
-      if (!out.ok) {
-        return fail("rename-failed", `herdr-app tab.rename 失败（${out.code ?? "error"}）：${out.stderr.trim().slice(0, 200)}`, {
-          tab_id,
-          before,
-          retryable: false,
-          instruction: "改名结果未确认：先 action=context 核对 tab 名，不重复发送，不重建 tab 或终端",
-        });
-      }
-      const after = await currentTabName(tab_id, signal);
-      if (after !== name) {
-        return fail("rename-unverified", `改名未确认：实况 tab 名 ${JSON.stringify(after)} ≠ 请求 ${JSON.stringify(name)}`, {
-          tab_id,
-          before,
-          requested: name,
-        });
-      }
-      changed = true;
-    }
-
-    let piSession: Record<string, unknown> = { named: false, reason: "未接入本 Pi 会话命名" };
-    if (namePiSession) {
-      try {
-        namePiSession(name);
-        piSession = { named: true };
-      } catch (error) {
-        piSession = { named: false, error: String((error as Error)?.message ?? error).slice(0, 200) };
-      }
-    }
-
-    return {
-      ok: true,
-      code: "ok",
-      tab_id,
-      tab_name: shared ? before : name,
-      before,
-      shared,
-      changed,
-      pi_session: piSession,
-      technical_ids_preserved: true,
-    };
-  }
-
-  async function actionContext(signal?: AbortSignal) {
-    const id = await identity(signal);
-    if (!id.ok) return id;
-    await reconcile(signal);
-    return {
-      ok: true,
-      code: "ok",
-      role: role() || "main",
-      ...id.value,
-      registered: registered(),
-      unknown: state.unknown,
-      routing: routingStatus(),
-    };
-  }
-
-  async function actionStatus(signal?: AbortSignal) {
-    const id = await identity(signal);
-    if (!id.ok) return id;
-    const peers = [];
-    for (const record of state.peers.values()) peers.push(await peerView(record, signal));
-    const blocked = peers.filter((peer) => peer.status === "blocked").map((peer) => peer.address);
-    const ready = peers.filter((peer) => peer.report.exists).map((peer) => peer.address);
-    const next = state.unknown
-      ? "上次创建结果未知：先 action=context 对账；仍不能确认就人工核对，不得重派"
-      : blocked.length > 0
-        ? `有 peer 处于 blocked（${blocked.join(", ")}）：读屏幕原因并询问用户，不要 --force`
-        : ready.length > 0
-          ? `有 peer 已写报告（${ready.join(", ")}）：派后台 scout/worker 读报告与产物验收`
-          : peers.length > 0
-            ? "等待 peer 回报（报告/回执/hc 消息）；不要循环 wait"
-            : "尚无本次登记的 peer；需要时 action=dispatch";
-    return {
-      ok: true,
-      code: "ok",
-      role: role() || "main",
-      address: id.value.address,
-      space_id: id.value.space_id,
-      tab_id: id.value.tab_id,
-      pane: id.value.pane,
-      app: id.value.app,
-      status: id.value.status,
-      cwd: id.value.cwd,
-      turn: id.value.turn,
-      peers,
-      unknown: state.unknown,
-      next,
-      routing: routingStatus(),
-    };
-  }
-
-  async function actionDispatch(params: HerdrParams, signal?: AbortSignal) {
-    if (role() === "peer") return fail("peer-no-dispatch", "PI_LOOP_ROLE=peer：peer 不可再派发");
-    if (state.unknown) {
-      return fail("duplicate-refused", "上次创建结果未知：先 action=context 对账，拒绝重复创建", {
-        unknown: state.unknown,
-        retryable: false,
-        instruction: "先 action=context 对账；仍不能确认就人工核对 hc ls，然后 /reload 重置本进程登记，不得盲目重派。",
-        recovery: "context 对账 → 人工核对 → /reload",
-      });
-    }
-    let roleText: string;
-    let taskText: string;
-    let taskId: string;
-    let attemptId: string;
-    let thinking: Thinking;
-    let taskDir: string;
-    try {
-      roleText = checkRole(params.role);
-      taskText = checkTask(params.task);
-      taskId = checkTaskId(params.taskId);
-      attemptId = checkAttemptId(params.attemptId);
-      thinking = checkThinking(params.thinking);
-      taskDir = resolveTaskDir(params.taskDir);
-      if (params.model !== undefined && params.model !== "") checkModel(params.model);
-    } catch (error) {
-      return fail("invalid-params", (error as Error).message);
-    }
-
-    const id = await identity(signal);
-    if (!id.ok) return id;
-
-    const chainProblem = launchChainProblem();
-    if (chainProblem) {
-      return fail("spawn-failed", `固定启动链不可用：${chainProblem}`, {
-        stage: "preflight",
-        retryable: true,
-        instruction: "未创建任何终端。修好该路径（或重新部署扩展）后再派发；仍失败就停下报告。",
-      });
-    }
-
-    const name = hcName(taskId);
-    if ([...state.peers.values()].some((peer) => peer.name === name)) {
-      return fail("duplicate-refused", `本次已用 name ${name} 建过 peer；不重复创建`, { registered: registered() });
-    }
-    const report = join(taskDir, `report-${slug(taskId)}.md`);
-    const receipt = join(taskDir, "receipts", `${slug(taskId)}-${attemptId}.json`);
-    const message = dispatchMessage(taskText, { taskId, attemptId, report, receipt });
-
-    // 固定 argv：只有校验过的值，没有调用方给的命令、路径或旗标。
-    const args = [
-      ...dispatchPrefix(taskDir, name),
-      roleText,
-      "--model",
-      params.model ? checkModel(params.model) : model,
-      "--thinking",
-      thinking,
-      "--",
-      message,
-    ];
-
-    const out = await exec(hcBin, args, { timeout: TIMEOUTS.dispatch, signal });
-    if (!out.ok && !out.timedOut && typeof out.code === "string" && NOT_STARTED_CODES.has(out.code)) {
-      return fail("spawn-failed", `hc 未执行（${out.code}）：${out.stderr.trim().slice(0, 200)}`, {
-        stage: "spawn",
-        retryable: true,
-        instruction: "hc 子进程没起来，未创建任何终端。修好路径或权限后可重试；仍失败就停下报告。",
-      });
-    }
-
     const parsed = parseJson(out.ok ? out.stdout : out.stderr);
-    const errorKind = parsed.ok ? String(parsed.value?.error?.kind ?? "") : "";
+    const kind = errorKindOf(parsed);
     if (!out.ok) {
-      if (NOT_CREATED_ERROR_KINDS.has(errorKind)) {
-        return fail("precheck-failed", `hc run 拒绝创建（${errorKind}）：${parsed.ok ? String(parsed.value?.error?.message ?? "") : out.stderr.trim().slice(0, 200)}`, {
+      if (!out.timedOut && typeof out.code === "string" && NOT_STARTED_CODES.has(out.code)) {
+        return fail("hc-unavailable", `hc.exe 未执行（${out.code}）：${errorDetailOf(parsed, out)}`, {
+          stage: "spawn",
+          retryable: true,
+        });
+      }
+      if (!out.timedOut && NOT_CREATED_KINDS.has(kind)) {
+        return fail("hc-error", `hc run 拒绝创建（${kind}）：${errorDetailOf(parsed, out)}`, {
           stage: "precheck",
           retryable: true,
-          instruction: "hc 已确认没有创建终端。修正参数（名字冲突/目录不存在）后可重试；不要换名字硬撞。",
         });
       }
-      state.unknown = { code: errorKind || "status-unknown", name, at: now().toISOString() };
-      return fail("status-unknown", `hc run 失败（${out.code ?? "error"}）：${out.stderr.trim().slice(0, 200)}`, {
-        stage: "spawn",
-        retryable: false,
+      const reason = classifyFailure(out, parsed);
+      const detail = errorDetailOf(parsed, out);
+      state.unknown = {
+        name,
+        childSessionName,
+        taskId,
+        taskDir,
+        cwd,
+        label,
+        agent,
+        startedAt,
+        reason: kind || reason,
+        detail,
+        at: now().toISOString(),
+      };
+      return fail("unknown", `hc run 失败且创建结果未知（${reason}）：${detail}`, {
+        status: "unknown",
         unknown: state.unknown,
-        instruction: "可能已创建（超时/中断/非零退出）：禁止重派。先 action=context 对账，再人工核对 hc ls。",
-        recovery: "context 对账 → 人工核对 → /reload",
+        retryable: false,
       });
     }
     if (!parsed.ok) {
-      state.unknown = { code: "protocol-error", name, at: now().toISOString() };
-      return fail("status-unknown", "hc run 输出不是 JSON：创建结果未知", {
-        stage: "parse",
-        retryable: false,
+      state.unknown = {
+        name,
+        childSessionName,
+        taskId,
+        taskDir,
+        cwd,
+        label,
+        agent,
+        startedAt,
+        reason: "protocol-error",
+        detail: "hc run 输出不是 JSON",
+        at: now().toISOString(),
+      };
+      return fail("unknown", "hc run 输出不是 JSON：创建结果未知", {
+        status: "unknown",
         unknown: state.unknown,
-        instruction: "禁止重派；先 action=context 对账，再人工核对 hc ls",
-        recovery: "context 对账 → 人工核对 → /reload",
+        retryable: false,
+      });
+    }
+    const term = extractTerminal(parsed.value);
+    if (!term.address || !LOCAL_ADDRESS.test(term.address)) {
+      state.unknown = {
+        name,
+        childSessionName,
+        taskId,
+        taskDir,
+        cwd,
+        label,
+        agent,
+        startedAt,
+        reason: "missing-address",
+        detail: "hc run 成功但缺少终端地址",
+        at: now().toISOString(),
+      };
+      return fail("unknown", "hc run 返回成功但缺少终端地址：创建结果未知", {
+        status: "unknown",
+        unknown: state.unknown,
+        retryable: false,
+      });
+    }
+    if ((term.name && term.name !== name) || (term.parent !== undefined && term.parent !== parent)) {
+      state.unknown = {
+        name,
+        childSessionName,
+        handle: term.address,
+        taskId,
+        taskDir,
+        cwd,
+        label,
+        agent,
+        startedAt,
+        reason: "unverified-parent",
+        detail: `hc run 返回 name=${String(term.name)} parent=${String(term.parent)}`,
+        at: now().toISOString(),
+      };
+      return fail("unknown", "hc run 返回的 name/parent 与当前终端不符：归属未知", {
+        status: "unknown",
+        address: term.address,
+        unknown: state.unknown,
+        retryable: false,
       });
     }
 
-    const value = parsed.value ?? {};
-    const address = value.address;
-    if (!isLocalAddress(address)) {
-      state.unknown = { code: "protocol-error", name, at: now().toISOString() };
-      return fail("status-unknown", "hc run 返回成功但缺少终端地址：创建结果未知", {
-        retryable: false,
-        unknown: state.unknown,
-        instruction: "禁止重派；人工核对 hc ls，确认后 /reload 重置登记",
-        recovery: "人工核对 → /reload",
-      });
-    }
-    if (value.name !== name || value.parent !== id.value.address || value.state !== "live") {
-      // 地址已创建但我们无法确认归属：登记为未归属，封锁后续创建。
-      state.unknown = { code: "unverified-parent", name, detail: address, at: now().toISOString() };
-      return fail("status-unknown", "hc run 返回的 name/parent/state 与本终端不符：归属未知", {
-        address,
-        retryable: false,
-        unknown: state.unknown,
-        instruction: "终端可能已创建：不要重派、不要自行 kill；人工核对 hc get 后 /reload",
-        recovery: "人工核对 → /reload",
-      });
-    }
-
-    const record: PeerRecord = {
-      address,
+    const record: RunRecord = {
+      handle: term.address,
       name,
-      role: roleText,
-      task_id: taskId,
-      attempt_id: attemptId,
-      report,
-      receipt,
-      created_at: now().toISOString(),
+      childSessionName,
+      taskId,
+      taskDir,
+      cwd,
+      label,
+      agent,
+      startedAt,
     };
-    state.peers.set(address, record);
+    registerRecovered(record);
+
+    let waitResult: Record<string, unknown> | undefined;
+    let waitUnknown: Record<string, unknown> | undefined;
+    const seconds = waitSeconds(timeoutMs);
+    if (seconds !== undefined) {
+      const waitArgs = ["wait", term.address, "--json", "--timeout", String(seconds)];
+      const waitOut = await runHc(waitArgs, (seconds + 15) * 1000, opts.signal);
+      const waitParsed = parseJson(waitOut.ok ? waitOut.stdout : waitOut.stderr);
+      if (waitOut.ok && waitParsed.ok) {
+        waitResult = waitParsed.value && typeof waitParsed.value === "object" ? waitParsed.value : { value: waitParsed.value };
+      } else if (!waitOut.ok) {
+        const reason = classifyFailure(waitOut, waitParsed);
+        waitUnknown = {
+          reason,
+          detail: errorDetailOf(waitParsed, waitOut),
+          at: now().toISOString(),
+        };
+      } else {
+        waitUnknown = { reason: "protocol-error", detail: "hc wait 输出不是 JSON", at: now().toISOString() };
+      }
+    }
+
     return {
       ok: true,
       code: "ok",
-      status: "created",
-      address,
-      name,
-      parent: id.value.address,
-      cwd: value.cwd ?? taskDir,
-      role: roleText,
-      task_id: taskId,
-      attempt_id: attemptId,
-      report,
-      receipt,
-      model,
-      thinking,
-      argv_forms: {
-        cwd: "--cwd <taskDir>",
-        peer: "固定启动器 peer-launch.mjs 设 PI_LOOP_ROLE=peer",
-        parent: "--parent <本终端地址>",
-      },
-      registered: registered(),
-      next_action: "记下 report/receipt；用 action=status 看状态，等 peer 主动回报或 hc 消息，不要循环 wait",
+      runId: record.handle,
+      handle: record.handle,
+      name: record.name,
+      childSessionName: record.childSessionName,
+      taskId: record.taskId,
+      taskDir: record.taskDir,
+      cwd: record.cwd,
+      label: record.label,
+      agent: record.agent,
+      startedAt: record.startedAt,
+      registered: true,
+      ...(waitResult
+        ? {
+            wait_result: waitResult,
+            ...(typeof waitResult.exit_code === "number" ? { exit_code: waitResult.exit_code } : {}),
+            ...(typeof waitResult.reason === "string" ? { wait_reason: waitResult.reason } : {}),
+          }
+        : {}),
+      ...(waitUnknown ? { wait_unknown: waitUnknown } : {}),
     };
   }
 
-  async function actionFollowup(params: HerdrParams, signal?: AbortSignal) {
-    if (role() === "peer") return fail("peer-no-followup", "PI_LOOP_ROLE=peer：peer 不向其它 peer 发消息");
-    let text: string;
-    try {
-      text = checkFollowupText(params.text);
-    } catch (error) {
-      return fail("invalid-params", (error as Error).message);
-    }
-    const target = String(params.terminal ?? "").trim();
-    if (!isPeerAddress(target)) return fail("invalid-params", "terminal 必须是 hc 终端地址（t7 或 machine/t7）");
-    const record = state.peers.get(target);
-    if (!record) {
-      return fail("unregistered-peer", "目标不是本次由 herdr_loop 创建并登记的 peer；拒绝发送", { registered: registered() });
-    }
-    if (target === mainAddress()) return fail("unregistered-peer", "目标是本终端自身；拒绝发送");
-
-    // 机械核查：仍在跑、parent 是本终端、名字与登记一致、没有待处理的 blocked。
-    const got = await hcCall(["get", target, "--json"], TIMEOUTS.status, signal);
-    if (!got.out.ok) return fail("preflight-failed", `hc get 失败（${got.out.code ?? "error"}）：${got.out.stderr.trim().slice(0, 200)}`);
-    const parsed = parseJson(got.out.stdout);
-    if (!parsed.ok) return fail("protocol-error", "hc get 输出不是 JSON");
-    const value = parsed.value ?? {};
-    if (value.state !== "live") return fail("preflight-failed", `目标状态是 ${String(value.state)}，不是 live；拒绝发送`);
-    if (value.parent !== mainAddress() || value.name !== record.name) {
-      return fail("preflight-failed", "目标的 parent 或 name 与登记不一致；地址可能已被复用，拒绝发送");
-    }
-    if (value.status?.state === "blocked") {
-      return fail("preflight-failed", "目标处于 blocked（有提示待处理）：读屏幕并询问用户，不要绕开", {
-        state: "blocked",
+  async function statusOne(
+    target: string,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<ToolResult> {
+    const out = await runHc(["get", "--json", target], HC_TIMEOUTS.get, opts.signal);
+    const parsed = parseJson(out.ok ? out.stdout : out.stderr);
+    if (!out.ok) {
+      const reason = classifyFailure(out, parsed);
+      return unknownResult(target, reason === "error" ? errorKindOf(parsed) || "hc-error" : reason, errorDetailOf(parsed, out), {
+        registered: Boolean(findRecord(target)),
       });
     }
-
-    // 一次 send：`--if idle` 保证只在空闲时输入；失败不重发。
-    const sent = await hcCall(["send", "--json", "--if", "idle", target, text], TIMEOUTS.followup, signal);
-    if (!sent.out.ok) {
-      if (sent.kind === "status_mismatch") {
-        return fail("not-idle", "目标不在 idle：本轮不发，先 action=status 看状态", { address: target, sent: false });
-      }
-      return fail("send-unknown", `hc send 失败（${sent.out.code ?? "error"}）：${sent.out.stderr.trim().slice(0, 200)}`, {
-        address: target,
-        sent: false,
-        instruction: "提交未确认：先 action=status 与 hc read 核对，不要重发",
-      });
+    if (!parsed.ok) {
+      return unknownResult(target, "protocol-error", "hc get 输出不是 JSON", { registered: Boolean(findRecord(target)) });
     }
-    return { ok: true, code: "ok", address: target, sent: true, submitted: true, chars: text.length };
+    const term = extractTerminal(parsed.value);
+    if (!term.state) {
+      return unknownResult(target, "protocol-error", "hc get 输出缺少 state", { registered: Boolean(findRecord(target)) });
+    }
+    const record = findRecord(target);
+    const address = term.address ?? target;
+    const statusBag = term.root && typeof term.root === "object" && term.root.status && typeof term.root.status === "object"
+      ? term.root.status
+      : null;
+    return {
+      ok: true,
+      code: "ok",
+      runId: address,
+      handle: address,
+      target,
+      name: term.name ?? record?.name ?? null,
+      state: term.state,
+      terminal_status: statusBag && typeof statusBag.state === "string" ? statusBag.state : null,
+      turn: typeof term.root?.turn === "number" ? term.root.turn : null,
+      exit_code: typeof term.root?.exit_code === "number" ? term.root.exit_code : null,
+      reason: typeof term.root?.reason === "string" ? term.root.reason : null,
+      cwd: term.cwd ?? record?.cwd ?? null,
+      parent: term.parent ?? null,
+      registered: Boolean(record),
+      ...(record
+        ? {
+            childSessionName: record.childSessionName,
+            taskId: record.taskId,
+            taskDir: record.taskDir,
+            label: record.label,
+            startedAt: record.startedAt,
+            agent: record.agent,
+          }
+        : {}),
+      terminal: parsed.value,
+    };
   }
 
-  async function run(params: HerdrParams, opts: { signal?: AbortSignal } = {}): Promise<ToolResult> {
-    const action = params?.action;
-    if (!(ACTIONS as readonly string[]).includes(String(action))) {
-      return fail("invalid-params", `action 只能是 ${ACTIONS.join(" / ")}`);
+  async function actionStatus(params: HerdrParams, opts: { signal?: AbortSignal }): Promise<ToolResult> {
+    let runId: string | undefined;
+    if (params.runId !== undefined && params.runId !== "") {
+      try {
+        runId = checkRunId(params.runId);
+      } catch (error) {
+        return fail("invalid-input", errorMessage(error));
+      }
     }
-    // 执行端兜底：双环境歧义时只允许诊断动作，不派发、不跟进。
-    if (action !== "context" && action !== "status" && conflict?.()) {
-      return fail(
-        "ambiguous-backend",
-        "本进程同时带 Rex 与 Herdr 标记：两个 loop 后端都不注册，拒绝派发；只保留一侧环境标记后重开会话",
+    if (runId !== undefined) {
+      if (state.unknown && (runId === state.unknown.name || runId === state.unknown.handle)) {
+        await reconcileUnknown(opts.signal);
+      }
+      return statusOne(runId, opts);
+    }
+    if (state.unknown) {
+      const reconciled = await reconcileUnknown(opts.signal);
+      if (!reconciled) {
+        return fail("unknown", "上次 hc 子终端创建结果未知（unknown）：status 对账尚未确认", {
+          status: "unknown",
+          unknown: state.unknown,
+        });
+      }
+    }
+    const runs: Record<string, unknown>[] = [];
+    for (const record of state.order) {
+      const result = await statusOne(record.handle, opts);
+      runs.push({
+        runId: record.handle,
+        handle: record.handle,
+        name: record.name,
+        childSessionName: record.childSessionName,
+        taskId: record.taskId,
+        taskDir: record.taskDir,
+        label: record.label,
+        startedAt: record.startedAt,
+        ...result,
+      });
+    }
+    return { ok: true, code: "ok", runs };
+  }
+
+  async function actionFollowup(params: HerdrParams, opts: { signal?: AbortSignal }): Promise<ToolResult> {
+    let runId: string;
+    let text: string;
+    let timeoutMs: number | undefined;
+    try {
+      runId = checkRunId(params.runId);
+      text = checkFollowupText(params.text);
+      timeoutMs = checkTimeoutMs(params.timeoutMs);
+    } catch (error) {
+      return fail("invalid-input", errorMessage(error));
+    }
+    const seconds = waitSeconds(timeoutMs);
+    const args =
+      seconds === undefined
+        ? ["send", "--json", runId, text]
+        : ["send", "--json", "--wait", "--timeout", String(seconds), runId, text];
+    const out = await runHc(args, seconds === undefined ? HC_TIMEOUTS.send : (seconds + 15) * 1000, opts.signal);
+    const parsed = parseJson(out.ok ? out.stdout : out.stderr);
+    if (!out.ok) {
+      const reason = classifyFailure(out, parsed);
+      if (reason === "unreachable" || reason === "timeout" || reason === "handle-lost") {
+        return unknownResult(
+          runId,
+          reason === "error" ? errorKindOf(parsed) || "hc-error" : reason,
+          errorDetailOf(parsed, out),
+          { registered: Boolean(findRecord(runId)) },
+        );
+      }
+      return fail("hc-error", `hc send 失败（${errorKindOf(parsed) || out.code || "error"}）：${errorDetailOf(parsed, out)}`, {
+        runId,
+        handle: runId,
+        sent: false,
+      });
+    }
+    if (!parsed.ok) {
+      return unknownResult(runId, "protocol-error", "hc send 输出不是 JSON", {
+        sent: false,
+        registered: Boolean(findRecord(runId)),
+      });
+    }
+    return {
+      ok: true,
+      code: "ok",
+      runId,
+      handle: runId,
+      sent: true,
+      result: parsed.value,
+      registered: Boolean(findRecord(runId)),
+    };
+  }
+
+  async function actionStop(params: HerdrParams, opts: { signal?: AbortSignal }): Promise<ToolResult> {
+    let runId: string;
+    let interrupt = false;
+    let timeoutMs: number | undefined;
+    try {
+      runId = checkRunId(params.runId);
+      if (params.interrupt !== undefined && typeof params.interrupt !== "boolean") {
+        throw new Error("interrupt 必须是布尔值");
+      }
+      interrupt = params.interrupt === true;
+      timeoutMs = checkTimeoutMs(params.timeoutMs);
+    } catch (error) {
+      return fail("invalid-input", errorMessage(error));
+    }
+
+    if (interrupt) {
+      const out = await runHc(["interrupt", "--json", runId], HC_TIMEOUTS.interrupt, opts.signal);
+      const parsed = parseJson(out.ok ? out.stdout : out.stderr);
+      if (!out.ok) {
+        const reason = classifyFailure(out, parsed);
+        if (reason === "unreachable" || reason === "timeout" || reason === "handle-lost") {
+          return unknownResult(runId, reason, errorDetailOf(parsed, out), { mode: "interrupt" });
+        }
+        return fail("hc-error", `hc interrupt 失败（${errorKindOf(parsed) || out.code || "error"}）：${errorDetailOf(parsed, out)}`, {
+          mode: "interrupt",
+          runId,
+          handle: runId,
+        });
+      }
+      return {
+        ok: true,
+        code: "ok",
+        mode: "interrupt",
+        runId,
+        handle: runId,
+        interrupted: true,
+        result: parsed.ok ? parsed.value : out.stdout.trim(),
+        registered: Boolean(findRecord(runId)),
+      };
+    }
+
+    const killed = await runHc(["kill", "--json", runId], HC_TIMEOUTS.kill, opts.signal);
+    const killParsed = parseJson(killed.ok ? killed.stdout : killed.stderr);
+    if (!killed.ok) {
+      const reason = classifyFailure(killed, killParsed);
+      if (reason === "unreachable" || reason === "timeout" || reason === "handle-lost") {
+        return unknownResult(runId, reason, errorDetailOf(killParsed, killed), { mode: "kill" });
+      }
+      return fail("hc-error", `hc kill 失败（${errorKindOf(killParsed) || killed.code || "error"}）：${errorDetailOf(killParsed, killed)}`, {
+        mode: "kill",
+        runId,
+        handle: runId,
+      });
+    }
+
+    const seconds = waitSeconds(timeoutMs);
+    const waitArgs =
+      seconds === undefined ? ["wait", runId, "--json"] : ["wait", runId, "--json", "--timeout", String(seconds)];
+    const waited = await runHc(waitArgs, seconds === undefined ? 180000 : (seconds + 15) * 1000, opts.signal);
+    const waitParsed = parseJson(waited.ok ? waited.stdout : waited.stderr);
+    if (!waited.ok) {
+      const reason = classifyFailure(waited, waitParsed);
+      return unknownResult(runId, reason, `hc kill 已执行，但 hc wait 无法确认退出码：${errorDetailOf(waitParsed, waited)}`, {
+        mode: "kill",
+        killed: true,
+        registered: Boolean(findRecord(runId)),
+      });
+    }
+    if (!waitParsed.ok) {
+      return unknownResult(runId, "protocol-error", "hc kill 已执行，但 hc wait 输出不是 JSON", {
+        mode: "kill",
+        killed: true,
+        registered: Boolean(findRecord(runId)),
+      });
+    }
+    const waitValue = waitParsed.value && typeof waitParsed.value === "object" ? waitParsed.value : { value: waitParsed.value };
+    return {
+      ok: true,
+      code: "ok",
+      mode: "kill",
+      runId,
+      handle: runId,
+      killed: true,
+      exit_code: typeof waitValue.exit_code === "number" ? waitValue.exit_code : null,
+      ...(typeof waitValue.reason === "string" ? { wait_reason: waitValue.reason } : {}),
+      wait_result: waitValue,
+      kill_result: killParsed.ok ? killParsed.value : killed.stdout.trim(),
+      registered: Boolean(findRecord(runId)),
+    };
+  }
+
+  function gateCode(): string {
+    if (state.contextError?.code) return state.contextError.code;
+    if (state.renameError?.code) return state.renameError.code;
+    return state.renamed ? "context-required" : "rename-required";
+  }
+
+  function nativeDispatchGateReason(toolName: string, input: unknown): string | undefined {
+    if (toolName === SUBAGENT_LAUNCH_TOOL) {
+      if (!requestsForeground(input)) return undefined;
+      return (
+        "herdr-loop: 拒绝 workflow 子代理的前台启动（subagent_launch 带 async:false）：" +
+        "前台子会话在父进程内运行、不加载环境扩展，权限检查与 deny 规则不会生效。" +
+        "不改语义的写法：省略 async 或显式传 async:true，父流程照样等待子代理并走后台 runner。"
       );
     }
+    if (requestsForeground(input)) {
+      return (
+        "herdr-loop: 拒绝前台子代理（async:false，或 clarify:true / foregroundOnly:true）：" +
+        "前台子会话在父进程内运行、不加载环境扩展，权限检查与 deny 规则不会生效。" +
+        "安全改法：传 async:true 并去掉 clarify / foregroundOnly，改后台 runner 子代理。"
+      );
+    }
+    if (!requestsExplicitBackground(input)) {
+      return (
+        "herdr-loop: 拒绝没写 async 的执行派发，因为无法确定它是否为后台：" +
+        "pi-subagents 的默认值取自该 agent 的 defaultAsync 与全局 asyncByDefault，" +
+        "可能转成不受管的前台子会话。安全改法：显式传 async:true，走后台 runner。"
+      );
+    }
+    const optionBag = input && typeof input === "object" ? (input as Record<string, unknown>).options : undefined;
+    if (
+      optionBag &&
+      typeof optionBag === "object" &&
+      !Array.isArray(optionBag) &&
+      Object.prototype.hasOwnProperty.call(optionBag, ASYNC_FIELD)
+    ) {
+      return (
+        `herdr-loop: 拒绝 ${toolName}.options.async：pi-subagents 0.91 只接受顶层 async:true，` +
+        "options.async 不是合法字段，可能被静默丢弃或改变前台语义。"
+      );
+    }
+    return undefined;
+  }
+
+  /**
+   * tool_call 启动门：未完成 rename → context 前拦截原生 subagent/subagent_workflow/
+   * subagent_launch（subagent_workflow validate:true 例外）；完成后原生派发须显式
+   * async:true 并拒绝前台开关。仅交互主会话（ctx.mode === "tui"）生效。
+   */
+  function toolCall(
+    event: { toolName?: unknown; input?: unknown } | undefined,
+    ctx: unknown,
+  ): { block: true; reason: string } | undefined {
+    const mode = (ctx as { mode?: unknown } | undefined)?.mode;
+    if (mode !== "tui") return undefined;
+    const toolName = String(event?.toolName ?? "");
+    if (!NATIVE_GATE_TOOLS.has(toolName)) return undefined;
+    const input = event?.input;
+    if (toolName === SUBAGENT_WORKFLOW_TOOL && isWorkflowValidation(input)) return undefined;
+    if (!state.renamed || !state.contextReady) {
+      return {
+        block: true,
+        reason:
+          `herdr-loop: Herdr 启动门未完成（${gateCode()}）：` +
+          `调用原生 ${toolName} 前必须先 herdr_loop({action:"rename"})，成功后再 herdr_loop({action:"context"})；` +
+          "未完成前禁止原生直调或转调绕过。",
+      };
+    }
+    const reason = nativeDispatchGateReason(toolName, input);
+    return reason ? { block: true, reason } : undefined;
+  }
+
+  async function run(
+    params: HerdrParams,
+    opts: { signal?: AbortSignal; ctx?: unknown } = {},
+  ): Promise<ToolResult> {
+    const action = params?.action;
+    if (!(ACTIONS as readonly string[]).includes(String(action))) {
+      return fail("invalid-input", `action 只能是 ${ACTIONS.join(" / ")}`);
+    }
+    const kind = role();
+    if (kind !== "main") {
+      const code =
+        action === "rename"
+          ? kind === "peer"
+            ? "peer-no-rename"
+            : "child-no-rename"
+          : kind === "peer"
+            ? "peer-no-dispatch"
+            : "child-no-dispatch";
+      return fail(code, `${kind} 进程不执行 herdr_loop 动作（不注册协调工具、不改主会话名、不派发）`);
+    }
+    if (action !== "context" && action !== "status" && options.conflict?.()) {
+      return fail("ambiguous-backend", "本进程同时带 Rex 与 Herdr 标记：拒绝派发/改名/跟进；只保留一侧环境标记后重开会话", {
+        blocked: true,
+      });
+    }
+    if (action !== "rename" && !state.renamed) {
+      return fail("rename-required", "任务第一动作必须是 rename；未成功 rename 前不执行 context/dispatch/status/followup/stop", {
+        ...(state.renameError ? { rename_error: state.renameError } : {}),
+        ...(state.contextError ? { context_error: state.contextError } : {}),
+      });
+    }
+    if (action !== "rename" && action !== "context" && !state.contextReady) {
+      return fail("context-required", "rename 后必须先成功 context；未成功 context 前不执行 dispatch/status/followup/stop", {
+        ...(state.contextError ? { context_error: state.contextError } : {}),
+      });
+    }
     try {
-      if (action === "context") return await actionContext(opts.signal);
-      if (action === "status") return await actionStatus(opts.signal);
-      if (action === "dispatch") return await actionDispatch(params, opts.signal);
-      if (action === "rename") return await actionRename(params, opts.signal);
-      return await actionFollowup(params, opts.signal);
+      if (action === "rename") return await actionRename(params);
+      if (action === "context") return actionContext(params, opts);
+      if (action === "dispatch") return await actionDispatch(params, opts);
+      if (action === "status") return await actionStatus(params, opts);
+      if (action === "followup") return await actionFollowup(params, opts);
+      return await actionStop(params, opts);
     } catch (error) {
-      return fail("error", String((error as Error)?.message ?? error).slice(0, 300));
+      return fail("error", errorMessage(error).slice(0, 300));
     }
   }
 
   /** Herdr 侧规则来源：herdr-loop 技能的固定标记段（缺失/不可读就降级，不注入）。 */
   function routing() {
     const path = options.routingPath ?? routingPathFor(env);
-    return readSection(path, ROUTING_BEGIN, ROUTING_END, MAX_ROUTING_CHARS, { readFile, stat });
+    return readSection(path, ROUTING_BEGIN, ROUTING_END, MAX_ROUTING_CHARS, {
+      readFile: options.readFile,
+      stat: options.stat,
+    });
   }
 
   function routingStatus() {
@@ -953,10 +1332,23 @@ export function createHerdrRuntime(options: HerdrRuntimeOptions = {}) {
     return section.ok ? sectionLines(section.text) : [];
   }
 
-  return { run, reset, registered, role, routing, routingStatus, routingLines, state };
+  return {
+    run,
+    toolCall,
+    reset,
+    sessionStart,
+    sessionTree,
+    onBeforeAgentStart,
+    registered,
+    role,
+    routing,
+    routingStatus,
+    routingLines,
+    state,
+  };
 }
 
-/** 工具参数：纯 JSON Schema，无命令、无 argv 字段。 */
+/** 工具参数：纯 JSON Schema；只有 hc 子终端固定动作与校验字段，无命令/argv。 */
 export const parameters = {
   type: "object",
   properties: {
@@ -964,45 +1356,67 @@ export const parameters = {
       type: "string",
       enum: [...ACTIONS],
       description:
-        "context 核验本终端坐标并列出本次已登记 peer；status 看本终端与 peer 状态/报告；dispatch 派发同机 peer；followup 向本次已建 peer 发一条文本；rename 改当前已核验 tab 名并同步本 Pi 会话名",
+        "rename 任务第一动作（改当前主 Pi 会话名）；context 只读确认；dispatch 经 hc.exe 启动当前终端的 hc 子终端跑 pi 任务；status/followup/stop 映射 hc get/send/interrupt/kill",
     },
-    role: { type: "string", description: "dispatch：职责摘要（一行，≤60 字符），成为 peer 的会话显示名" },
-    task: { type: "string", description: "dispatch：peer 的首任务正文（原样传入启动参数，不以 @ 开头）" },
-    taskId: { type: "string", description: "dispatch：任务编号（字母/数字/._-，≤40），决定 hc 技术名与报告/回执文件名" },
-    attemptId: { type: "string", description: "dispatch：尝试编号（默认 A1），进回执文件名" },
-    thinking: { type: "string", enum: ["low", "high", "max"], description: "dispatch：思考强度（默认 low）" },
-    taskDir: { type: "string", description: "dispatch：peer 的绝对工作目录，任意真实存在且可读可进入的目录都行（含仓库外与带空格路径）" },
-    model: { type: "string", description: "dispatch：模型（默认 magpie/group/deepseek-flash，只允许 provider/model 形式）" },
-    terminal: { type: "string", description: "followup：目标 hc 终端地址（必须是本次 dispatch 创建的）" },
+    name: { type: "string", description: "rename：当前主 Pi 会话的新名称（合法单行名，≤60 字符，不以 - 开头）" },
+    agent: { type: "string", description: "dispatch：任务角色/代理名（≤60 字符，登记用）" },
+    task: { type: "string", description: "dispatch：子终端首任务正文（≤8000 字符，不以 @ 开头）" },
+    taskId: { type: "string", description: "dispatch：任务编号（字母/数字/._-，≤40），用于派生 hc 终端名与子会话名（两者一致）" },
+    taskDir: { type: "string", description: "context/dispatch：可选任务目录（绝对、存在、目录；context 失败闭锁；dispatch 省略用 context 值或 cwd）" },
+    cwd: { type: "string", description: "dispatch：hc 子终端工作目录（绝对、存在、目录；省略时可用 taskDir）" },
+    label: { type: "string", description: "dispatch：任务显示名摘要（1–80 字符，登记与文档用）" },
+    timeoutMs: {
+      type: "integer",
+      minimum: 1,
+      description:
+        "可选：dispatch 在 hc run --bg 后用 hc wait 等待退出码的 check-in 超时（毫秒，向上取整为秒）；followup 传了则 hc send --wait；stop 终止后 hc wait 超时。省略时 dispatch 不等待、followup 不等待、stop 用 hc 默认",
+    },
+    runId: { type: "string", description: "status/followup/stop：hc 句柄（dispatch 返回的 address）或 hc 名称；status 省略时列出已登记终端" },
     text: { type: "string", description: "followup：跟进正文（≤2000 字符，不以 / ! @ # 开头）" },
-    name: { type: "string", description: "rename：当前 tab 与本 Pi 会话的新名称（emoji + 简短任务概要，一行，≤60 字符；用户指定名优先）" },
+    interrupt: { type: "boolean", description: "stop：true 用 hc interrupt 停当前回合；省略/false 用 hc kill 终止程序并用 hc wait 取退出码" },
   },
   required: ["action"],
   additionalProperties: false,
 };
 
 const DESCRIPTION =
-  "Herdr 同屏/同机 loop 桥接：核验本终端坐标、查 peer 状态与报告落盘、按固定 argv 派发同机 peer、向本次已建 peer 发一条跟进文本、改当前已核验 tab 名。" +
-  "只接受固定动作；不接受命令、argv 或任意目标。坐标必须同时对上 herdr-app 的 pane/tab/space 与 hc 记录；" +
-  "派发只登记本次确认创建的 peer，创建结果未知时拒绝再次创建；rename 目标固定为已核验的当前 tab。";
+  "Herdr 适配层（hc 子终端模式）：rename 启动门、context 只读确认、dispatch 经 hc.exe run --bg 启动当前终端" +
+  "（HC_TERMINAL_ID）的 hc 子终端跑 pi 任务（pi argv 带 --auto-approve 与 --name，子会话名与 hc 终端名一致），" +
+  "登记句柄/名称/childSessionName/taskDir/label/startedAt；status/followup/stop 映射 " +
+  "hc get/send/interrupt/kill 与 hc wait；hc 不可达或句柄丢失保留 unknown。除固定 hc.exe 外不启动其它子进程、" +
+  "不写任意 shell、不操作终端标签/布局。";
 
-const SNIPPET = "核验 Herdr 坐标、查 peer 状态/报告，或派发、跟进同机 peer、改当前 tab 名（固定 argv，无 shell）";
+const SNIPPET =
+  "Herdr hc 子终端：rename 第一动作 → context → dispatch 经 hc.exe 启动子终端跑 pi 任务；status/followup/stop 映射 hc get/send/interrupt/kill";
 
-/**
- * 工具描述区的边界行：只写“本工具能做什么、不能做什么”。
- * 具体动作细节与命名规则由 `pi-orchestrator[herdr-routing]` 行（来自 herdr-loop 技能固定段）
- * 与参数 schema / `action=context` 输出提供，这里不复述，避免同一会话出现两份。
- */
 const GUIDELINES = [
-  "Fixed actions only: context before dispatch (verifies HC_TERMINAL_ID against herdr-app and the hc record), status for this pane plus peer reports, dispatch one same-machine peer, followup one plain-text message, rename the verified current tab. No commands, argv, arbitrary targets, retries or --force.",
-  "With PI_LOOP_ROLE=peer: report only; never dispatch, follow up or rename.",
-  "Never use Rex commands, scripts or skills for Herdr work.",
+  "Compatibility actions only (the routing requirement comes from the herdr-loop fixed section): rename first (current main Pi session name), then context; then dispatch/status/followup/stop.",
+  "dispatch validates input and runs hc.exe with a fixed argv (execFile, no shell): hc run --bg --json --name <hcName> --cwd <cwd> --parent <HC_TERMINAL_ID> -- pi --auto-approve --name <hcName> <task>. The child Pi session is pre-named with the same hc terminal name, so its rename gate (name omitted) preserves it instead of falling back to the default session name; --auto-approve only answers asks (deny still denies). It registers handle/name/childSessionName/taskDir/label/startedAt; timeoutMs is optional and becomes hc wait --timeout when present.",
+  "status maps to hc get, followup maps to hc send, stop maps to hc interrupt (interrupt:true) or hc kill plus hc wait for exit code; hc unreachable or handle lost returns unknown and never guesses or retries. Native pi-subagents background runs remain a direct main-session path for batch work, outside dispatch.",
+  "pi-subagents 0.91 management syntax: top-level subagent always launches and rejects action; status/steer/resume/stop/wait/reply are separate tools; batch uses subagent_agents and orchestration uses subagent_workflow; stop terminates by default and interrupt:true pauses; rare tools load on demand via tool_search; peers never dispatch.",
+  "Native subagent/subagent_workflow/subagent_launch calls are blocked by this extension's tool_call gate until rename → context (subagent_workflow validate:true excepted); native launches must pass explicit async:true and reject foreground switches; peers/subagents never dispatch or call loop tools; no arbitrary shell, terminal layout/tab operations or Rex, and never use contact_supervisor as the main tool.",
 ];
 
-export function registerHerdr(pi: ExtensionAPI, options: HerdrRuntimeOptions = {}): HerdrRuntime {
-  // 本 Pi 进程支持会话命名时，rename 一并同步；不支持时只改 tab，如实回报。
-  const setSessionName = typeof pi.setSessionName === "function" ? (name: string) => pi.setSessionName(name) : undefined;
-  const runtime = createHerdrRuntime({ ...options, namePiSession: options.namePiSession ?? setSessionName });
+export function registerHerdr(pi: ExtensionAPI, options: HerdrRuntimeOptions = {}) {
+  const api = pi as unknown as {
+    getSessionName?: () => string | undefined;
+    setSessionName?: (name: string) => void;
+    events?: { emit?: (channel: string, payload: unknown) => void };
+  };
+  const runtime = createHerdrRuntime({
+    ...options,
+    emitGate:
+      options.emitGate ??
+      ((gate: HerdrGateState) => {
+        api.events?.emit?.(GATE_CHANNEL, gate);
+      }),
+    getSessionName:
+      options.getSessionName ??
+      (typeof api.getSessionName === "function" ? () => api.getSessionName?.() : undefined),
+    setSessionName:
+      options.setSessionName ??
+      (typeof api.setSessionName === "function" ? (name: string) => api.setSessionName?.(name) : undefined),
+  });
 
   const tool = {
     name: TOOL_NAME,
@@ -1017,10 +1431,16 @@ export function registerHerdr(pi: ExtensionAPI, options: HerdrRuntimeOptions = {
       params: HerdrParams,
       signal: AbortSignal | undefined,
       _onUpdate: unknown,
-      _ctx: unknown,
+      ctx: unknown,
     ) {
-      // 工具是否可用由通用扩展的门控与活动集决定；这里只做固定动作的校验与执行。
-      const result = await runtime.run(params, { signal });
+      const callCtx = ctx as { mode?: unknown; cwd?: unknown } | undefined;
+      if (callCtx && typeof callCtx.mode === "string" && callCtx.mode !== "tui") {
+        const result = fail("not-interactive-main", `herdr_loop 只在交互主会话（tui）可用；当前 mode=${callCtx.mode}`, {
+          mode: callCtx.mode,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(result) }], details: result, isError: true };
+      }
+      const result = await runtime.run(params, { signal, ctx: callCtx });
       const text = JSON.stringify(result);
       return result.ok
         ? { content: [{ type: "text", text }], details: result }
@@ -1028,9 +1448,17 @@ export function registerHerdr(pi: ExtensionAPI, options: HerdrRuntimeOptions = {
     },
   };
 
-  pi.registerTool(tool);
+  pi.registerTool(tool as never);
 
-  // 只清本进程的登记（peers / unknown）；不改工具集，活动集归通用扩展门控。
+  pi.on("tool_call", async (event, ctx) =>
+    runtime.toolCall(event as { toolName?: unknown; input?: unknown }, ctx),
+  );
+  pi.on("session_start", (event, ctx) => {
+    runtime.sessionStart(event as { reason?: string }, ctx);
+  });
+  pi.on("session_tree", (_event, ctx) => {
+    runtime.sessionTree(ctx);
+  });
   pi.on("session_shutdown", () => runtime.reset());
 
   return runtime;

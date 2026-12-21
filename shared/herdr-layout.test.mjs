@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const root=join(import.meta.dirname,'..');
-for (const os of ['mac','win']) {
+for (const os of ['mac']) {
   const dir=join(root,os,'skills/herdr-loop');
   const {manage}=await import(pathToFileURL(join(dir,'scripts/herdr-layout.mjs')));
   function fixture(){
@@ -69,7 +69,3 @@ for (const os of ['mac','win']) {
     assert.throws(()=>manage(['list'],assert.fail,{}));
   });
 }
-test('两端脚本同步',()=>{
-  const source=os=>readFileSync(join(root,os,'skills/herdr-loop/scripts/herdr-layout.mjs'),'utf8');
-  assert.equal(source('mac'),source('win'));
-});
