@@ -1,9 +1,9 @@
 ---
 name: recorder
-description: 📝 轻量低思考状态记录员：只维护 TODO.md 活页与事件日志，省主模型 token
+description: 📝 轻量状态记录员：只维护 TODO.md 活页与事件日志，省主模型 token
 advertise: true
-model: magpie/auto/deepseek-flash
-thinking: low
+model: magpie/group/muse-ember-1.1
+thinking: medium
 tools: read, write, edit
 extensions:
 inheritProjectContext: false
