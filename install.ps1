@@ -30,4 +30,8 @@ function Link-Config {
 # ── Windows 侧配置（首次启用时补全）──
 # Link-Config "$DOTFILES\win\example" "$HOME\...\example"
 
+# Rex 服务器端配置（键位等）。客户端外观不在此部署：开启 Remote Control 后
+# 手动运行 win\rex\apply-client-settings.ps1，见 win\rex\README.md。
+Link-Config "$DOTFILES\win\rex\init.lua" "$env:APPDATA\rex\init.lua"
+
 Write-Host "🎉 dotfiles(win) 部署完成"
