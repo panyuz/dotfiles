@@ -27,7 +27,8 @@ curl -sS -X POST "http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/
 ## 工具、搜索与代理分工
 
 - 搜代码/文件优先 `rg`、`fd`、`find`；`run_command` 必传 `toolSummary`（2–5 词名词短语）；工件仅用于大型报告/图表/持久方案，禁建无意义工件。
-- 主代理负责沟通、决策、`TODO.md` 与最终交付；短任务直接做，有独立/并行/隔离收益时默认 `invoke_subagent`（或 `run_workflow`），需同屏或 Pi 低思考模型时用 `rex split` / `rex window new`。
+- 主代理负责沟通、决策、`TODO.md` 与最终交付；批量/非极短的文件读写、检索查询与整理优先派轻量 `invoke_subagent` 执行以省主上下文（有并行/隔离收益可用 `run_workflow`），需同屏或 Pi 低思考模型时用 `rex split` / `rex window new`。
+- `invoke_subagent` 默认走 Helium（覆盖工具默认 `inherit`）：简单文件读写/常规查询传 `Gemini Helium (Low)` 或 `Gemini Helium (Medium)`，复杂生成（HTML/长报告/深度综合）传 `Gemini Helium (High)`，仅在用户要求或需主模型深度推理时改传其他模型。
 - `rex-loop-agy` **仅用户显式调用**时启动，先核 `$REX_BLOCK` 与 `rex whoami --json` 并确认边界与派发方案。
 - 边界：子代理禁再派发；单工作区只一写手（并行用 `workspace: "share"|"branch"`）；核实模型与首任务送达；受阻即停并报，不静默换模型/后端，只清本次已验收资源；按需渐进读 skill（`rex` 跳过 `session rename`、`rex-loop-agy`、`hc --skill`、`herdr-app-agy`）。
 
