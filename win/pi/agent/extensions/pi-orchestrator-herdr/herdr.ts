@@ -1,31 +1,27 @@
 // herdr.ts — Herdr 适配层（hc 子终端模式，Pi 扩展模块）。
 //
 // 导出 registerHerdr(pi)：注册唯一协调入口工具 `herdr_loop`。动作集固定为
-// rename / context / dispatch / status / followup / stop：
-//   1. rename：每任务第一动作，只改当前主 Pi 会话名；失败阻断后续动作。
-//   2. context：只读确认会话名、cwd 与门控状态；taskDir 存在性失败则闭锁。
-//   3. dispatch：校验输入后用 execFile 固定调用 `hc.exe run --bg --json`，
+// dispatch / status / followup / stop：
+//   1. dispatch：校验输入后用 execFile 固定调用 `hc.exe run --bg --json`，
 //      启动当前 `HC_TERMINAL_ID` 的 hc 子终端并在其中运行 pi 任务（pi argv 带
-//      `--auto-approve` 与 `--name <hcName>`；子会话名与 hc 终端名一致，子会话
-//      rename 省略 name 时保留该预置名）；登记句柄（address）/名称/childSessionName/
-//      taskDir/label/startedAt。timeoutMs 可选：传了在启动后用 `hc wait --timeout`
-//      等退出码，不传不等待。
-//   4. status/followup/stop：映射 `hc get`（状态）、`hc send`（跟进/注入输入）、
+//      `--auto-approve` 与 `--name <hcName>`；子会话名与 hc 终端名一致）；登记
+//      句柄（address）/名称/childSessionName/taskDir/label/startedAt。timeoutMs 可选：
+//      传了在启动后用 `hc wait --timeout` 等退出码，不传不等待。
+//   2. status/followup/stop：映射 `hc get`（状态）、`hc send`（跟进/注入输入）、
 //      `hc interrupt`（停当前回合）与 `hc kill`（终止程序，随后 `hc wait` 取退出码）。
 //      hc 不可达或句柄丢失时保留 unknown 语义，不猜、不重试。
 //
+// 会话改名不再由本工具承担：主会话直接执行一行脚本
+// `hc label $env:HC_TERMINAL_ID name="<名称>"`（与派发并行，非前置；失败只影响终端名）。
+// 旧启动门（rename → context 状态机）与 tool_call 拦截已整体删除；本工具只承担
+// 显式可见通道：仅当用户明确要求 Herdr 可见子终端时才 dispatch，跟进用 status/followup/stop。
+//
 // 唯一允许的子进程调用是固定二进制的 hc.exe（execFile、参数数组、无 shell）；
-// 不再经原生 pi-subagents 转调 dispatch，不写任意 shell/命令，不操作终端标签/布局。
+// 不写任意 shell/命令，不操作终端标签/布局。
 // 原生 pi-subagents 后台 runner 仍是主会话可直接调用的批量路径，不经本工具 dispatch。
 //
-// 启动门：任何任务第一动作必须是 `rename`；成功后再 `context`。之前 `context`/`dispatch`/
-// `status`/`followup`/`stop` 返回 `rename-required`；未成功 `context` 前 `dispatch`/`status`/
-// `followup`/`stop` 返回 `context-required`。
-//
-// 边界：仅交互主会话注册工具与规则；子代理、`PI_ORCHESTRATOR_CHILD=1`、peer、桥子进程
-// 不注册工具、不执行任何动作（入口仅保留 tool_call 递归派发阻断）。主会话的 tool_call
-// 启动门拦截未 rename → context 前的原生 subagent/subagent_workflow/subagent_launch，
-// 要求原生派发显式 async:true，并拒绝前台开关。
+// 边界：仅交互主会话注册工具与规则；子代理、peer、桥子进程入口一律早退，
+// 不注册工具、不挂钩子；子代理只执行和回报，不派发、不调用 loop 工具（规则层约束）。
 
 import { execFile } from "node:child_process";
 import { statSync } from "node:fs";
@@ -35,14 +31,11 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { readSection, sectionLines } from "./routing.ts";
 
 export const TOOL_NAME = "herdr_loop";
-export const ACTIONS = ["rename", "context", "dispatch", "status", "followup", "stop"] as const;
-export const DEFAULT_SESSION_NAME = "🧭 Herdr 主会话";
+export const ACTIONS = ["dispatch", "status", "followup", "stop"] as const;
 export const MAX_TASK_CHARS = 8000;
 export const MAX_FOLLOWUP_CHARS = 2000;
 export const MAX_AGENT_CHARS = 60;
 export const MAX_LABEL_CHARS = 80;
-export const MAX_NAME_CHARS = 60;
-export const GATE_CHANNEL = "pi-orchestrator:herdr-gate";
 
 /** 本机 hc 固定路径（不经 PATH 解析）与固定 pi 程序名。 */
 export const HC_BIN = "C:/Users/smart/AppData/Local/Programs/herdr-core/hc.exe";
@@ -65,31 +58,6 @@ const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 const TASK_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const FOLLOWUP_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
-
-/** 原生 pi-subagents 启动类工具：rename → context 未完成前由 tool_call 启动门拦截。 */
-export const NATIVE_GATE_TOOLS = new Set<string>([
-  "subagent",
-  "subagent_workflow",
-  "subagent_launch",
-]);
-
-/** peer / 子代理 / 桥进程禁止递归派发或调用 loop 的工具。 */
-export const RECURSIVE_DISPATCH_TOOLS = new Set<string>([
-  "subagent",
-  "subagent_workflow",
-  "subagent_launch",
-  "subagent_schedule",
-  "subagent_refine",
-  "subagent_project",
-  "herdr_loop",
-  "rex_loop",
-]);
-
-const SUBAGENT_WORKFLOW_TOOL = "subagent_workflow";
-const SUBAGENT_LAUNCH_TOOL = "subagent_launch";
-const ASYNC_FIELD = "async";
-const CLARIFY_FIELD = "clarify";
-const FOREGROUND_ONLY_FIELD = "foregroundOnly";
 
 export type Action = (typeof ACTIONS)[number];
 export type ProcessIdentity = "main" | "child" | "peer" | "bridge";
@@ -122,16 +90,6 @@ export function agentDir(env: Record<string, string | undefined> = process.env):
 /** 可信规则来源：只能在 Pi 自己的 agent dir 下，每次调用时重新解析。 */
 export function routingPathFor(env: Record<string, string | undefined> = process.env): string {
   return join(agentDir(env), ...ROUTING_SKILL);
-}
-
-/** rename 名称：一行、无控制字符、长度受限；它就是当前 Pi 会话显示名。 */
-export function checkDisplayName(value: unknown): string {
-  const text = String(value ?? "").trim();
-  if (!text) throw new Error("缺少 name（当前 Pi 会话的新名称）");
-  if (text.length > MAX_NAME_CHARS) throw new Error(`name 过长（${text.length} > ${MAX_NAME_CHARS}）`);
-  if (CONTROL_RE.test(text)) throw new Error("name 不可包含控制字符或换行");
-  if (text.startsWith("-")) throw new Error("name 不能以 - 开头");
-  return text;
 }
 
 /** dispatch 的 agent 名：一行、无控制字符、长度受限。 */
@@ -245,19 +203,8 @@ export type ToolResult = {
   [key: string]: unknown;
 };
 
-export type HerdrGateState = {
-  version: 1;
-  renamed: boolean;
-  contextReady: boolean;
-  ready: boolean;
-  code?: string;
-  error?: string;
-  at: string;
-};
-
 export type HerdrParams = {
   action?: unknown;
-  name?: unknown;
   agent?: unknown;
   task?: unknown;
   taskId?: unknown;
@@ -317,10 +264,6 @@ export type HerdrRuntimeOptions = {
   exec?: ExecFn;
   hcBin?: string;
   piProgram?: string;
-  getSessionName?: () => string | undefined;
-  setSessionName?: (name: string) => void;
-  cwd?: () => string;
-  emitGate?: (gate: HerdrGateState) => void;
   routingPath?: string;
   conflict?: () => boolean;
   readFile?: (path: string) => string;
@@ -423,27 +366,6 @@ function errorDetailOf(parsed: { ok: true; value: any } | { ok: false }, out: Ex
   return text.slice(0, 200);
 }
 
-/** `subagent_workflow({ validate: true })` 只校验脚本、不启动任何子代理。 */
-export function isWorkflowValidation(input: unknown): boolean {
-  return Boolean(input) && typeof input === "object" && (input as Record<string, unknown>).validate === true;
-}
-
-/** 调用是否明确要求前台执行：顶层 async:false，或 clarify/foregroundOnly，或 options.async:false。 */
-export function requestsForeground(input: unknown): boolean {
-  if (!input || typeof input !== "object") return false;
-  const record = input as Record<string, unknown>;
-  if (record[ASYNC_FIELD] === false) return true;
-  if (record[CLARIFY_FIELD] === true || record[FOREGROUND_ONLY_FIELD] === true) return true;
-  const options = record.options;
-  return Boolean(options) && typeof options === "object" && (options as Record<string, unknown>)[ASYNC_FIELD] === false;
-}
-
-/** 只认顶层显式 async:true：pi-subagents 0.91 的默认值来自 agent/config，tool_call 入参不可见。 */
-export function requestsExplicitBackground(input: unknown): boolean {
-  if (!input || typeof input !== "object") return false;
-  return (input as Record<string, unknown>)[ASYNC_FIELD] === true;
-}
-
 export function createHerdrRuntime(options: HerdrRuntimeOptions = {}) {
   const env = options.env ?? (process.env as Record<string, string | undefined>);
   const runCmd = options.exec ?? execFileExec;
@@ -452,11 +374,6 @@ export function createHerdrRuntime(options: HerdrRuntimeOptions = {}) {
   const now = options.now ?? (() => new Date());
 
   const state = {
-    renamed: false,
-    contextReady: false,
-    renameError: null as null | { code: string; error: string; at: string },
-    contextError: null as null | { code: string; error: string; at: string },
-    contextTaskDir: null as string | null,
     runs: new Map<string, RunRecord>(),
     order: [] as RunRecord[],
     unknown: null as UnknownState | null,
@@ -474,191 +391,16 @@ export function createHerdrRuntime(options: HerdrRuntimeOptions = {}) {
   }
 
   function reset() {
-    state.renamed = false;
-    state.contextReady = false;
-    state.renameError = null;
-    state.contextError = null;
-    state.contextTaskDir = null;
     state.runs.clear();
     state.order = [];
     state.unknown = null;
   }
 
-  function emitGate(code?: string, error?: string) {
-    const ready = state.renamed && state.contextReady;
-    const gate: HerdrGateState = {
-      version: 1,
-      renamed: state.renamed,
-      contextReady: state.contextReady,
-      ready,
-      ...(code ? { code } : {}),
-      ...(error ? { error } : {}),
-      at: now().toISOString(),
-    };
-    try {
-      options.emitGate?.(gate);
-    } catch {
-      // 事件总线不可用时不改变本地门状态；动作仍按本地状态 fail-closed。
-    }
-    return gate;
-  }
-
-  function resetGate(code = "rename-required", error?: string) {
-    state.renamed = false;
-    state.contextReady = false;
-    state.renameError = null;
-    state.contextError = null;
-    emitGate(code, error);
-  }
-
-  function lockGate(code: string, error: string) {
-    state.renamed = false;
-    state.contextReady = false;
-    state.contextError = { code, error, at: now().toISOString() };
-    emitGate(code, error);
-  }
-
-  /** 新用户任务/重载/切换后重新门控；custom 通知与工具续轮不触发。 */
-  function onBeforeAgentStart(event: { messageType?: unknown } | undefined, ctx: unknown): boolean {
-    const mode = (ctx as { mode?: unknown } | undefined)?.mode;
-    if (event?.messageType !== "user" || mode !== "tui") return false;
-    resetGate("rename-required", "新的用户任务：先 rename 再 context");
-    return true;
-  }
-
   function sessionStart(event: { reason?: string } | undefined, _ctx: unknown) {
     if (event?.reason === "new") {
-      state.runs.clear();
-      state.order = [];
-      state.unknown = null;
+      reset();
     }
-    resetGate("rename-required", "会话启动/重载/切换后重新执行 rename → context");
     return { ok: true, reason: event?.reason ?? "startup" };
-  }
-
-  function sessionTree(_ctx: unknown) {
-    resetGate("rename-required", "会话分支切换后重新执行 rename → context");
-    return { ok: true, reason: "tree" };
-  }
-
-  const renameBlock = (code: string, error: string, extra: Record<string, unknown> = {}) => {
-    state.renamed = false;
-    state.contextReady = false;
-    state.renameError = { code, error, at: now().toISOString() };
-    emitGate(code, error);
-    return fail(code, error, { ...extra, blocked: true, rename_failed: true });
-  };
-
-  function renameOpened(name: string, extra: Record<string, unknown>): ToolResult {
-    state.renamed = true;
-    state.contextReady = false;
-    state.renameError = null;
-    state.contextError = null;
-    emitGate("context-required", "rename 已成功，继续 context 后才能派发");
-    return { ok: true, code: "ok", renamed: true, name, ...extra };
-  }
-
-  async function actionRename(params: HerdrParams): Promise<ToolResult> {
-    const getter = options.getSessionName;
-    const setter = options.setSessionName;
-    if (typeof getter !== "function" || typeof setter !== "function") {
-      return renameBlock("rename-failed", "当前 Pi 会话不支持 getSessionName/setSessionName，无法确认改名");
-    }
-    let currentRaw: string | undefined;
-    try {
-      currentRaw = getter();
-    } catch (error) {
-      return renameBlock("rename-failed", `读取当前 Pi 会话名失败：${errorMessage(error).slice(0, 200)}`);
-    }
-    const current = typeof currentRaw === "string" ? currentRaw : "";
-    let target: string;
-    if (params.name !== undefined) {
-      try {
-        target = checkDisplayName(params.name);
-      } catch (error) {
-        return renameBlock("invalid-input", errorMessage(error));
-      }
-    } else {
-      // 省略 name：非空原名（含人工名）保持不变；空名用默认会话名。
-      target = current.trim() ? current : DEFAULT_SESSION_NAME;
-    }
-
-    // 同名幂等：不写入，直接算成功。
-    if (current === target) {
-      return renameOpened(target, { changed: false, preserved: true });
-    }
-
-    try {
-      setter(target);
-    } catch (error) {
-      return renameBlock("rename-failed", `setSessionName 失败：${errorMessage(error).slice(0, 200)}`, {
-        before: current,
-        requested: target,
-      });
-    }
-    let after: string | undefined;
-    try {
-      after = getter();
-    } catch (error) {
-      return renameBlock("rename-unverified", `改名后无法读取会话名：${errorMessage(error).slice(0, 200)}`, {
-        before: current,
-        requested: target,
-      });
-    }
-    if (after !== target) {
-      return renameBlock(
-        "rename-unverified",
-        `改名未确认：当前 Pi 会话名 ${JSON.stringify(after)} ≠ 请求 ${JSON.stringify(target)}`,
-        { before: current, requested: target },
-      );
-    }
-    return renameOpened(target, { changed: true, preserved: false, before: current || null });
-  }
-
-  function actionContext(params: HerdrParams, opts: { ctx?: unknown }): ToolResult {
-    let taskInfo: Record<string, unknown> | undefined;
-    if (params.taskDir !== undefined) {
-      try {
-        taskInfo = { ok: true, path: resolveTaskDir(params.taskDir) };
-      } catch (error) {
-        const message = errorMessage(error);
-        lockGate("invalid-input", `context 任务目录非法：${message}`);
-        return fail("invalid-input", `context 任务目录非法：${message}`, {
-          blocked: true,
-          context_failed: true,
-          context_ready: false,
-          task_dir: { ok: false, error: message },
-        });
-      }
-    }
-    state.contextTaskDir = taskInfo ? String(taskInfo.path) : null;
-    let name: string | null = null;
-    if (typeof options.getSessionName === "function") {
-      try {
-        const raw = options.getSessionName();
-        name = typeof raw === "string" ? raw : null;
-      } catch {
-        name = null;
-      }
-    }
-    const ctxCwd = (opts.ctx as { cwd?: unknown } | undefined)?.cwd;
-    const cwd = typeof ctxCwd === "string" && ctxCwd ? ctxCwd : (options.cwd?.() ?? process.cwd());
-    state.contextReady = true;
-    state.contextError = null;
-    emitGate("ok");
-    const terminalId = mainAddress();
-    return {
-      ok: true,
-      code: "ok",
-      name,
-      cwd,
-      renamed: state.renamed,
-      context_ready: true,
-      ready: state.renamed && state.contextReady,
-      actions: [...ACTIONS],
-      ...(terminalId ? { terminal_id: terminalId } : {}),
-      ...(taskInfo ? { task_dir: taskInfo } : {}),
-    };
   }
 
   async function runHc(args: string[], timeout: number, signal?: AbortSignal): Promise<ExecResult> {
@@ -751,7 +493,7 @@ export function createHerdrRuntime(options: HerdrRuntimeOptions = {}) {
       taskText = checkTask(params.task);
       taskId = checkTaskId(params.taskId);
       cwd = params.cwd !== undefined ? resolveCwd(params.cwd) : resolveTaskDir(params.taskDir);
-      taskDir = params.taskDir !== undefined ? resolveTaskDir(params.taskDir) : (state.contextTaskDir ?? cwd);
+      taskDir = params.taskDir !== undefined ? resolveTaskDir(params.taskDir) : cwd;
       label = checkLabel(params.label);
       timeoutMs = checkTimeoutMs(params.timeoutMs);
     } catch (error) {
@@ -1191,81 +933,9 @@ export function createHerdrRuntime(options: HerdrRuntimeOptions = {}) {
     };
   }
 
-  function gateCode(): string {
-    if (state.contextError?.code) return state.contextError.code;
-    if (state.renameError?.code) return state.renameError.code;
-    return state.renamed ? "context-required" : "rename-required";
-  }
-
-  function nativeDispatchGateReason(toolName: string, input: unknown): string | undefined {
-    if (toolName === SUBAGENT_LAUNCH_TOOL) {
-      if (!requestsForeground(input)) return undefined;
-      return (
-        "herdr-loop: 拒绝 workflow 子代理的前台启动（subagent_launch 带 async:false）：" +
-        "前台子会话在父进程内运行、不加载环境扩展，权限检查与 deny 规则不会生效。" +
-        "不改语义的写法：省略 async 或显式传 async:true，父流程照样等待子代理并走后台 runner。"
-      );
-    }
-    if (requestsForeground(input)) {
-      return (
-        "herdr-loop: 拒绝前台子代理（async:false，或 clarify:true / foregroundOnly:true）：" +
-        "前台子会话在父进程内运行、不加载环境扩展，权限检查与 deny 规则不会生效。" +
-        "安全改法：传 async:true 并去掉 clarify / foregroundOnly，改后台 runner 子代理。"
-      );
-    }
-    if (!requestsExplicitBackground(input)) {
-      return (
-        "herdr-loop: 拒绝没写 async 的执行派发，因为无法确定它是否为后台：" +
-        "pi-subagents 的默认值取自该 agent 的 defaultAsync 与全局 asyncByDefault，" +
-        "可能转成不受管的前台子会话。安全改法：显式传 async:true，走后台 runner。"
-      );
-    }
-    const optionBag = input && typeof input === "object" ? (input as Record<string, unknown>).options : undefined;
-    if (
-      optionBag &&
-      typeof optionBag === "object" &&
-      !Array.isArray(optionBag) &&
-      Object.prototype.hasOwnProperty.call(optionBag, ASYNC_FIELD)
-    ) {
-      return (
-        `herdr-loop: 拒绝 ${toolName}.options.async：pi-subagents 0.91 只接受顶层 async:true，` +
-        "options.async 不是合法字段，可能被静默丢弃或改变前台语义。"
-      );
-    }
-    return undefined;
-  }
-
-  /**
-   * tool_call 启动门：未完成 rename → context 前拦截原生 subagent/subagent_workflow/
-   * subagent_launch（subagent_workflow validate:true 例外）；完成后原生派发须显式
-   * async:true 并拒绝前台开关。仅交互主会话（ctx.mode === "tui"）生效。
-   */
-  function toolCall(
-    event: { toolName?: unknown; input?: unknown } | undefined,
-    ctx: unknown,
-  ): { block: true; reason: string } | undefined {
-    const mode = (ctx as { mode?: unknown } | undefined)?.mode;
-    if (mode !== "tui") return undefined;
-    const toolName = String(event?.toolName ?? "");
-    if (!NATIVE_GATE_TOOLS.has(toolName)) return undefined;
-    const input = event?.input;
-    if (toolName === SUBAGENT_WORKFLOW_TOOL && isWorkflowValidation(input)) return undefined;
-    if (!state.renamed || !state.contextReady) {
-      return {
-        block: true,
-        reason:
-          `herdr-loop: Herdr 启动门未完成（${gateCode()}）：` +
-          `调用原生 ${toolName} 前必须先 herdr_loop({action:"rename"})，成功后再 herdr_loop({action:"context"})；` +
-          "未完成前禁止原生直调或转调绕过。",
-      };
-    }
-    const reason = nativeDispatchGateReason(toolName, input);
-    return reason ? { block: true, reason } : undefined;
-  }
-
   async function run(
     params: HerdrParams,
-    opts: { signal?: AbortSignal; ctx?: unknown } = {},
+    opts: { signal?: AbortSignal } = {},
   ): Promise<ToolResult> {
     const action = params?.action;
     if (!(ACTIONS as readonly string[]).includes(String(action))) {
@@ -1273,35 +943,15 @@ export function createHerdrRuntime(options: HerdrRuntimeOptions = {}) {
     }
     const kind = role();
     if (kind !== "main") {
-      const code =
-        action === "rename"
-          ? kind === "peer"
-            ? "peer-no-rename"
-            : "child-no-rename"
-          : kind === "peer"
-            ? "peer-no-dispatch"
-            : "child-no-dispatch";
-      return fail(code, `${kind} 进程不执行 herdr_loop 动作（不注册协调工具、不改主会话名、不派发）`);
+      const code = kind === "peer" ? "peer-no-dispatch" : "child-no-dispatch";
+      return fail(code, `${kind} 进程不执行 herdr_loop 动作（不注册协调工具、不派发）`);
     }
-    if (action !== "context" && action !== "status" && options.conflict?.()) {
-      return fail("ambiguous-backend", "本进程同时带 Rex 与 Herdr 标记：拒绝派发/改名/跟进；只保留一侧环境标记后重开会话", {
+    if (action !== "status" && options.conflict?.()) {
+      return fail("ambiguous-backend", "本进程同时带 Rex 与 Herdr 标记：拒绝派发/跟进/停止；只保留一侧环境标记后重开会话", {
         blocked: true,
       });
     }
-    if (action !== "rename" && !state.renamed) {
-      return fail("rename-required", "任务第一动作必须是 rename；未成功 rename 前不执行 context/dispatch/status/followup/stop", {
-        ...(state.renameError ? { rename_error: state.renameError } : {}),
-        ...(state.contextError ? { context_error: state.contextError } : {}),
-      });
-    }
-    if (action !== "rename" && action !== "context" && !state.contextReady) {
-      return fail("context-required", "rename 后必须先成功 context；未成功 context 前不执行 dispatch/status/followup/stop", {
-        ...(state.contextError ? { context_error: state.contextError } : {}),
-      });
-    }
     try {
-      if (action === "rename") return await actionRename(params);
-      if (action === "context") return actionContext(params, opts);
       if (action === "dispatch") return await actionDispatch(params, opts);
       if (action === "status") return await actionStatus(params, opts);
       if (action === "followup") return await actionFollowup(params, opts);
@@ -1334,11 +984,8 @@ export function createHerdrRuntime(options: HerdrRuntimeOptions = {}) {
 
   return {
     run,
-    toolCall,
     reset,
     sessionStart,
-    sessionTree,
-    onBeforeAgentStart,
     registered,
     role,
     routing,
@@ -1356,13 +1003,12 @@ export const parameters = {
       type: "string",
       enum: [...ACTIONS],
       description:
-        "rename 任务第一动作（改当前主 Pi 会话名）；context 只读确认；dispatch 经 hc.exe 启动当前终端的 hc 子终端跑 pi 任务；status/followup/stop 映射 hc get/send/interrupt/kill",
+        "dispatch 经 hc.exe 启动当前终端的 hc 子终端跑 pi 任务；status/followup/stop 映射 hc get/send/interrupt/kill",
     },
-    name: { type: "string", description: "rename：当前主 Pi 会话的新名称（合法单行名，≤60 字符，不以 - 开头）" },
     agent: { type: "string", description: "dispatch：任务角色/代理名（≤60 字符，登记用）" },
     task: { type: "string", description: "dispatch：子终端首任务正文（≤8000 字符，不以 @ 开头）" },
     taskId: { type: "string", description: "dispatch：任务编号（字母/数字/._-，≤40），用于派生 hc 终端名与子会话名（两者一致）" },
-    taskDir: { type: "string", description: "context/dispatch：可选任务目录（绝对、存在、目录；context 失败闭锁；dispatch 省略用 context 值或 cwd）" },
+    taskDir: { type: "string", description: "dispatch：可选任务目录（绝对、存在、目录；省略时用 cwd）" },
     cwd: { type: "string", description: "dispatch：hc 子终端工作目录（绝对、存在、目录；省略时可用 taskDir）" },
     label: { type: "string", description: "dispatch：任务显示名摘要（1–80 字符，登记与文档用）" },
     timeoutMs: {
@@ -1380,43 +1026,24 @@ export const parameters = {
 };
 
 const DESCRIPTION =
-  "Herdr 适配层（hc 子终端模式）：rename 启动门、context 只读确认、dispatch 经 hc.exe run --bg 启动当前终端" +
-  "（HC_TERMINAL_ID）的 hc 子终端跑 pi 任务（pi argv 带 --auto-approve 与 --name，子会话名与 hc 终端名一致），" +
-  "登记句柄/名称/childSessionName/taskDir/label/startedAt；status/followup/stop 映射 " +
-  "hc get/send/interrupt/kill 与 hc wait；hc 不可达或句柄丢失保留 unknown。除固定 hc.exe 外不启动其它子进程、" +
+  "Herdr 适配层（hc 子终端模式）：dispatch 经 hc.exe run --bg 启动当前终端（HC_TERMINAL_ID）的 hc 子终端跑 pi 任务" +
+  "（pi argv 带 --auto-approve 与 --name，子会话名与 hc 终端名一致），登记句柄/名称/childSessionName/taskDir/label/startedAt；" +
+  "status/followup/stop 映射 hc get/send/interrupt/kill 与 hc wait；hc 不可达或句柄丢失保留 unknown。" +
+  "会话改名走脚本 `hc label $env:HC_TERMINAL_ID name=<名称>`，不经本工具。除固定 hc.exe 外不启动其它子进程、" +
   "不写任意 shell、不操作终端标签/布局。";
 
 const SNIPPET =
-  "Herdr hc 子终端：rename 第一动作 → context → dispatch 经 hc.exe 启动子终端跑 pi 任务；status/followup/stop 映射 hc get/send/interrupt/kill";
+  "Herdr hc 子终端：dispatch 经 hc.exe 启动子终端跑 pi 任务（改名走 hc label 脚本）；status/followup/stop 映射 hc get/send/interrupt/kill";
 
 const GUIDELINES = [
-  "Compatibility actions only (the routing requirement comes from the herdr-loop fixed section): rename first (current main Pi session name), then context; then dispatch/status/followup/stop.",
-  "dispatch validates input and runs hc.exe with a fixed argv (execFile, no shell): hc run --bg --json --name <hcName> --cwd <cwd> --parent <HC_TERMINAL_ID> -- pi --auto-approve --name <hcName> <task>. The child Pi session is pre-named with the same hc terminal name, so its rename gate (name omitted) preserves it instead of falling back to the default session name; --auto-approve only answers asks (deny still denies). It registers handle/name/childSessionName/taskDir/label/startedAt; timeoutMs is optional and becomes hc wait --timeout when present.",
-  "status maps to hc get, followup maps to hc send, stop maps to hc interrupt (interrupt:true) or hc kill plus hc wait for exit code; hc unreachable or handle lost returns unknown and never guesses or retries. Native pi-subagents background runs remain a direct main-session path for batch work, outside dispatch.",
-  "pi-subagents 0.91 management syntax: top-level subagent always launches and rejects action; status/steer/resume/stop/wait/reply are separate tools; batch uses subagent_agents and orchestration uses subagent_workflow; stop terminates by default and interrupt:true pauses; rare tools load on demand via tool_search; peers never dispatch.",
-  "Native subagent/subagent_workflow/subagent_launch calls are blocked by this extension's tool_call gate until rename → context (subagent_workflow validate:true excepted); native launches must pass explicit async:true and reject foreground switches; peers/subagents never dispatch or call loop tools; no arbitrary shell, terminal layout/tab operations or Rex, and never use contact_supervisor as the main tool.",
+  "Explicit visible channel only: call herdr_loop dispatch only when the user explicitly asks for Herdr-visible subterminals; default subagent work goes through native pi-subagents (scout/worker/recorder). Session rename is a one-line script (hc label $env:HC_TERMINAL_ID name=\"<emoji+task>\"), run in parallel with dispatch, not a tool action.",
+  "dispatch validates input and runs hc.exe with a fixed argv (execFile, no shell): hc run --bg --json --name <hcName> --cwd <cwd> --parent <HC_TERMINAL_ID> -- pi --auto-approve --name <hcName> <task>. --auto-approve only answers asks (deny still denies). It registers handle/name/childSessionName/taskDir/label/startedAt; timeoutMs is optional and becomes hc wait --timeout when present.",
+  "status maps to hc get, followup maps to hc send, stop maps to hc interrupt (interrupt:true) or hc kill plus hc wait for exit code; hc unreachable or handle lost returns unknown and never guesses or retries.",
+  "Subagents and peers only execute and report back: they never dispatch again or call loop tools (rule-level constraint, no code enforcement); no arbitrary shell, terminal layout/tab operations or Rex; never use contact_supervisor as the main tool.",
 ];
 
 export function registerHerdr(pi: ExtensionAPI, options: HerdrRuntimeOptions = {}) {
-  const api = pi as unknown as {
-    getSessionName?: () => string | undefined;
-    setSessionName?: (name: string) => void;
-    events?: { emit?: (channel: string, payload: unknown) => void };
-  };
-  const runtime = createHerdrRuntime({
-    ...options,
-    emitGate:
-      options.emitGate ??
-      ((gate: HerdrGateState) => {
-        api.events?.emit?.(GATE_CHANNEL, gate);
-      }),
-    getSessionName:
-      options.getSessionName ??
-      (typeof api.getSessionName === "function" ? () => api.getSessionName?.() : undefined),
-    setSessionName:
-      options.setSessionName ??
-      (typeof api.setSessionName === "function" ? (name: string) => api.setSessionName?.(name) : undefined),
-  });
+  const runtime = createHerdrRuntime(options);
 
   const tool = {
     name: TOOL_NAME,
@@ -1440,7 +1067,7 @@ export function registerHerdr(pi: ExtensionAPI, options: HerdrRuntimeOptions = {
         });
         return { content: [{ type: "text", text: JSON.stringify(result) }], details: result, isError: true };
       }
-      const result = await runtime.run(params, { signal, ctx: callCtx });
+      const result = await runtime.run(params, { signal });
       const text = JSON.stringify(result);
       return result.ok
         ? { content: [{ type: "text", text }], details: result }
@@ -1450,14 +1077,8 @@ export function registerHerdr(pi: ExtensionAPI, options: HerdrRuntimeOptions = {
 
   pi.registerTool(tool as never);
 
-  pi.on("tool_call", async (event, ctx) =>
-    runtime.toolCall(event as { toolName?: unknown; input?: unknown }, ctx),
-  );
   pi.on("session_start", (event, ctx) => {
     runtime.sessionStart(event as { reason?: string }, ctx);
-  });
-  pi.on("session_tree", (_event, ctx) => {
-    runtime.sessionTree(ctx);
   });
   pi.on("session_shutdown", () => runtime.reset());
 
