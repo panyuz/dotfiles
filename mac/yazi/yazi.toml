@@ -1,0 +1,109 @@
+# ── 布局 ────────────────────────────────────
+# 隐藏父目录列，给文件列表和预览更多空间
+# 适合在 Ghostty 右侧窄面板使用
+[mgr]
+ratio = [0, 4, 5]
+sort_by = "natural"
+sort_dir_first = true
+linemode = "size_and_mtime"
+show_hidden = false
+scrolloff = 5
+
+# ── 预览 ────────────────────────────────────
+[preview]
+wrap = "no"
+tab_size = 2
+max_width = 1000
+max_height = 1000
+image_filter = "triangle"
+image_quality = 75
+
+# ── 打开方式 ────────────────────────────────
+[opener]
+edit = [
+  # CotEditor 无 cot CLI（本机仅 /Applications/CotEditor.app，bundle id com.coteditor.CotEditor）：经 open/LaunchServices 按 bundle id 启动 GUI，orphan 避免 Yazi 等待/占用管道
+  { run = "open -b com.coteditor.CotEditor %s", orphan = true, desc = "Edit in CotEditor", for = "macos" },
+]
+open = [
+  { run = "open %s", desc = "Open", for = "macos" },
+]
+# Leaf 是终端 reader（~/.local/bin/leaf 0.22.1）：在 Rex 中经 leaf-open.sh
+# 以 argv 数组在浮动层打开（路径不经 shell 拼接）；非 Rex 环境回退为
+# 当前窗格内全屏打开。block=true：回退全屏时等 Leaf 退出，非 Rex 时
+# 脚本创建浮层后立即返回，Yazi 恢复后留在浮层之下。
+leaf = [
+  { run = "~/.config/yazi/leaf-open.sh %s1", block = true, desc = "Open in Leaf", for = "macos" },
+]
+csv = [
+  # Easy CSV Editor（本机 /Applications/Easy CSV Editor.app，bundle id com.vladbadea.csveditor，csv 声明为 Default Editor）：orphan 同 edit，避免 Yazi 等待
+  { run = "open -b com.vladbadea.csveditor %s", orphan = true, desc = "Edit in Easy CSV Editor", for = "macos" },
+]
+
+[open]
+prepend_rules = [
+  # Leaf 默认打开（Enter/o）：电子书与 Leaf 自带解析的 Office 文档
+  # O 交互菜单中仍可改用系统默认应用（open）
+  { url = "*.pdf", use = ["leaf", "open"] },
+  { url = "*.epub", use = ["leaf", "open"] },
+  { url = "*.docx", use = ["leaf", "open"] },
+  { url = "*.pptx", use = ["leaf", "open"] },
+  { url = "*.xlsx", use = ["leaf", "open"] },
+  { url = "*.xls", use = ["leaf", "open"] },
+  { url = "*.xlsm", use = ["leaf", "open"] },
+  { url = "*.ods", use = ["leaf", "open"] },
+  # Leaf 默认打开的文档：Enter 读、O 里选 edit 用 CotEditor 编辑，或用 open 走系统默认应用
+  { url = "*.md", use = ["leaf", "edit", "open"] },
+  { url = "*.markdown", use = ["leaf", "edit", "open"] },
+  { url = "*.rst", use = ["leaf", "edit", "open"] },
+  { url = "*.html", use = ["leaf", "edit", "open"] },
+  { url = "*.htm", use = ["leaf", "edit", "open"] },
+  { url = "*.xhtml", use = ["leaf", "edit", "open"] },
+  { url = "*.xht", use = ["leaf", "edit", "open"] },
+  # CSV：Enter 默认 Leaf 查看，O 里可改选 Easy CSV Editor 编辑（csv）、CotEditor 编辑（edit）或系统默认应用（open）
+  { url = "*.csv", use = ["leaf", "csv", "edit", "open"] },
+  # TSV：Enter 默认 Leaf 表格视图（ctrl+s 在 Leaf 内保存），O 里可改选 CotEditor 编辑或系统默认应用
+  { url = "*.tsv", use = ["leaf", "edit", "open"] },
+  # 图片：Leaf 0.22.1 按扩展名路由到自带解码器（实测假文件均报专用解码错误）
+  { url = "*.png", use = ["leaf", "open"] },
+  { url = "*.jpg", use = ["leaf", "open"] },
+  { url = "*.jpeg", use = ["leaf", "open"] },
+  { url = "*.gif", use = ["leaf", "open"] },
+  { url = "*.webp", use = ["leaf", "open"] },
+  { url = "*.bmp", use = ["leaf", "open"] },
+  { url = "*.tif", use = ["leaf", "open"] },
+  { url = "*.tiff", use = ["leaf", "open"] },
+  { url = "*.svg", use = ["leaf", "open"] },
+  { url = "*.avif", use = ["leaf", "open"] },
+  { url = "*.heic", use = ["leaf", "open"] },
+  # 音频：Leaf 自带播放器支持 MP3/AAC/ALAC(.m4a)/FLAC/WAV/AIFF/CAF/Ogg Vorbis（实测假文件均报专用播放器错误）
+  { url = "*.mp3", use = ["leaf", "open"] },
+  { url = "*.m4a", use = ["leaf", "open"] },
+  { url = "*.aac", use = ["leaf", "open"] },
+  { url = "*.flac", use = ["leaf", "open"] },
+  { url = "*.wav", use = ["leaf", "open"] },
+  { url = "*.aiff", use = ["leaf", "open"] },
+  { url = "*.aif", use = ["leaf", "open"] },
+  { url = "*.caf", use = ["leaf", "open"] },
+  { url = "*.ogg", use = ["leaf", "open"] },
+  # SQLite 数据库：Leaf 表格浏览 + 只读 SQL（实测 .db/.sqlite/.sqlite3 均路由到 SQLite 引擎）
+  { url = "*.db", use = ["leaf", "open"] },
+  { url = "*.sqlite", use = ["leaf", "open"] },
+  { url = "*.sqlite3", use = ["leaf", "open"] },
+  # 不列入规则（Leaf 0.22.1 实测不支持专用解析，或仅通用文本回退/专用子命令）：
+  #   .doc/.ppt/.rtf/.odt/.odp/.pages/.key/.numbers（Leaf 明确拒绝并提示转存）
+  #   .txt/.diff/.patch/.excalidraw/.leaf（leaf open 仅通用 reader 回退，专用入口是 diff/board/design 子命令）
+  #   .opus/.mobi/.chm/.djvu（无专用路由），以上保持 Yazi 原有默认处理
+  # 以下为原有编辑规则（保持不变）
+  { mime = "text/*", use = "edit" },
+  { mime = "application/json", use = "edit" },
+  { url = "*.toml", use = "edit" },
+  { url = "*.yaml", use = "edit" },
+  { url = "*.yml", use = "edit" },
+  { url = "*.sh", use = "edit" },
+  { url = "*.py", use = "edit" },
+  { url = "*.ts", use = "edit" },
+  { url = "*.js", use = "edit" },
+  { url = "*.go", use = "edit" },
+  { url = "*.rs", use = "edit" },
+  { url = "*.conf", use = "edit" },
+]

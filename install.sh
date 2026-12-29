@@ -30,6 +30,22 @@ link "$DOTFILES/mac/antigravity/AGENTS.md"   "$HOME/.gemini/config/AGENTS.md"
 link "$DOTFILES/mac/zsh/zshrc"               "$HOME/.zshrc"
 link "$DOTFILES/mac/starship/starship.toml"  "$HOME/.config/starship.toml"
 
+# yazi 配置（2026-12-27 纳入）：真源 mac/yazi/，文件级 symlink 到 ~/.config/yazi/。
+# plugins/、flavors/、package.toml 由 `ya pkg` 管理，仍留在 ~/.config/yazi/ 本机维护。
+# leaf-open.sh 是 Yazi 的 Leaf opener 辅助脚本（Rex 浮动层 / 回退全屏）。
+link "$DOTFILES/mac/yazi/yazi.toml"         "$HOME/.config/yazi/yazi.toml"
+link "$DOTFILES/mac/yazi/keymap.toml"       "$HOME/.config/yazi/keymap.toml"
+link "$DOTFILES/mac/yazi/init.lua"          "$HOME/.config/yazi/init.lua"
+link "$DOTFILES/mac/yazi/theme.toml"        "$HOME/.config/yazi/theme.toml"
+link "$DOTFILES/mac/yazi/leaf-open.sh"      "$HOME/.config/yazi/leaf-open.sh"
+# Leaf 键位：Rex 浮层内 Esc 关闭 Leaf 返回 Yazi（~/.config/leaf/config.toml）。
+mkdir -p "$HOME/.config/leaf"
+link "$DOTFILES/mac/leaf/config.toml"       "$HOME/.config/leaf/config.toml"
+# Unraid SMB 快速挂载：g u 挂载（KeePassXC→expect→mount_smbfs）/ g U 卸载确认。
+# 插件目录单独 link，不影响 ya pkg 管理的其余 plugins/。
+link "$DOTFILES/mac/yazi/unraid-mount.sh"   "$HOME/.config/yazi/unraid-mount.sh"
+link "$DOTFILES/mac/yazi/plugins/unraid-mount.yazi" "$HOME/.config/yazi/plugins/unraid-mount.yazi"
+
 # pi 用户级 extension（2026-10-11 起）：只 link 本仓库里的扩展，不做整目录循环。
 # ⚠️ ~/.pi/agent/extensions/herdr-agent-state.ts 是 herdr 官方集成的副本
 #    （herdr 自己安装并管理，重装/升级会覆盖）—— 不纳管，也不要被本循环覆盖。
@@ -47,8 +63,9 @@ link "$DOTFILES/mac/pi/agent/agents/recorder.md" "$HOME/.pi/agent/agents/recorde
 # 顶层派发使用 pi-subagents 的 forceTopLevelAsync。workflow 异步要求见全局 AGENTS.md。
 #   pi-rex     仅在 Rex 环境注册 rex_loop
 #   pi-herdr   仅在本机 hc 终端注册 herdr_loop
-# 只保留这两条，不把上面的 *.ts 循环扩成子目录递归，也不纳管其它目录。
-for orch_ext in pi-rex pi-herdr; do
+#   subagent-models  只读显示子代理实际命中模型（responseModel），无注册工具
+# 只保留这三条，不把上面的 *.ts 循环扩成子目录递归，也不纳管其它目录。
+for orch_ext in pi-rex pi-herdr subagent-models; do
   link "$DOTFILES/mac/pi/agent/extensions/$orch_ext" "$HOME/.pi/agent/extensions/$orch_ext"
 done
 # 旧名链接若仍在，清掉（改名后不留双注册入口）。

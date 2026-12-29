@@ -17,6 +17,7 @@ dotfiles/
 │   ├── herdr/config.toml     # herdr 主题/快捷键（symlink 到 ~/.config/herdr/config.toml）
 │   ├── zsh/zshrc             # 交互式 shell 全部配置（symlink 到 ~/.zshrc；含 eza 颜色、starship init、herdr 标题钩子）
 │   ├── starship/starship.toml # 提示符主题（symlink 到 ~/.config/starship.toml，gruvbox-rainbow 预设）
+│   ├── yazi/{yazi,keymap,theme}.toml,init.lua,leaf-open.sh,unraid-mount.sh,plugins/unraid-mount.yazi/ # Yazi 配置（symlink 到 ~/.config/yazi/；其余 plugins/flavors/package.toml 由 ya pkg 本机维护）
 │   ├── pi/agent/AGENTS.md    # pi 全局指令（symlink 到 ~/.pi/agent/AGENTS.md）
 │   ├── antigravity/AGENTS.md # agy 全局指令（symlink 到 ~/.gemini/AGENTS.md 与 ~/.gemini/config/AGENTS.md）
 │   └── skills/<name>/        # 全局 skill 真源（目录级 symlink → ~/.pi/agent/skills/ 与 ~/.gemini/antigravity-cli/skills/）
@@ -26,6 +27,8 @@ dotfiles/
 ├── install.ps1                # Windows 部署骨架
 └── .gitignore                 # 排除 *.log/*.sock/session.json/release-notes.json/.plugins.lock/**/models.yml
 ```
+
+> **2026-12-27 变更**：新增 Yazi 配置真源 `mac/yazi/`（`yazi.toml`/`keymap.toml`/`init.lua`/`theme.toml` 文件级 symlink 至 `~/.config/yazi/`，原部署文件由 install.sh 备份为 `.bak.<时间戳>`；`plugins/`/`flavors/`/`package.toml` 仍由 `ya pkg` 本机维护、不纳管）。`yazi.toml` 新增 `leaf` opener：PDF/EPUB/Office（docx/pptx/xlsx/xls/xlsm/ods）与 md/markdown/rst/html/htm/xhtml/xht 默认用 Leaf 打开（Rex 中经 `leaf-open.sh` 以 argv 数组在浮动层打开，非 Rex 回退全屏），`O` 菜单可改选 CotEditor（edit opener 经 `open -b com.coteditor.CotEditor` 启动，无 cot CLI）/系统默认应用；Yazi 文本类默认编辑（text/*、JSON/TOML/YAML/sh/py/ts/js/go/rs/conf 等 use=edit 规则）同走 CotEditor；Leaf 键位真源 `mac/leaf/config.toml`（`~/.config/leaf/config.toml` symlink，install.sh 纳管）：Rex 浮层内 Esc 关闭 Leaf 浮层返回 Yazi（reader 先清工具/搜索再退出、sheet/db/audio 的 Esc 直接退出），只改 Leaf 进程内键位、不影响 Yazi Esc 与其他窗口（Leaf 本体拒绝同键双绑，故 sheet/db 的 Esc 归 quit 而非清选区）；CSV/TSV 保持默认编辑、Leaf 为菜单候选。`.doc/.ppt/.rtf/.odt/.odp/.pages/.key/.numbers` 为 Leaf 不支持格式，未配规则。**追加（2026-12-27）**：Leaf 0.22.1 规则扩至全部专用路由格式并默认 Leaf（Rex 浮层经 leaf-open.sh），O 菜单保留 edit/open 备选——新增 csv/tsv 默认 Leaf 表格视图、图片（png/jpg/jpeg/gif/webp/bmp/tif/tiff/svg/avif/heic）、音频（mp3/m4a/aac/flac/wav/aiff/aif/caf/ogg）、SQLite（db/sqlite/sqlite3）；依据为对假文件实测 Leaf 按扩展名路由的专用解析错误（docx/xls/pdf/epub/图片解码/音频播放器/SQLite 引擎），`.txt/.diff/.patch/.excalidraw/.leaf` 仅通用 reader 回退或专用子命令、`.opus/.mobi/.chm/.djvu` 无专用路由，均未配规则。新增 Unraid SMB 快速挂载：`g u` 经 `unraid-mount.sh`（复用 comtools unraid-smb 的 KeePassXC 库/条目，密码经 expect pty 喂 mount_smbfs，不进 argv/文件/日志）挂载 photodoc 到 `~/Volumes/unraid-photodoc` 并自动进入，已挂载直接进入；`g U` 确认后普通卸载（占用失败即提示离开后重试，不会自动强制卸载；只认来源 `//user@host/share`+`smbfs` 的自有挂载，异源占用拒绝操作）；插件 `plugins/unraid-mount.yazi/` 与脚本由 install.sh 单独 symlink。
 
 > **2026-11-04 变更**：新增 Antigravity 全局指令真源 `mac/antigravity/AGENTS.md`，参考 Pi 全局指令并对齐 agy 原生工具栈与响应式子代理机制，通过 `install.sh` 分别 symlink 至 `~/.gemini/AGENTS.md`（CLI 发现）与 `~/.gemini/config/AGENTS.md`（IDE 发现）。
 

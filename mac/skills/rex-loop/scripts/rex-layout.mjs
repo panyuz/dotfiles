@@ -7,7 +7,7 @@ export const HELP = `Pi 工具调用速查（示例放在工具调用里，不�
 后台  subagent({agent:'scout',task:'目标和验收条件',async:true})
 并行  subagent({workflow:'parallel',args:{tasks:[{agent:'scout',task:'A'},{agent:'scout',task:'B'}]},async:true})
 可见  subagent({agent:'worker',task:'目标和验收条件',label:'执行',async:true,options:{machine:'local'}})
-并排  rex_loop({action:'layout',run:'本会话返回的 run ID',side:'right',ratio:60})
+并排  rex_loop({action:'layout',run:'本会话返回的 run ID',side:'right'})
 核对  subagent({action:'status',id})  活跃时补充指令 subagent({action:'steer',id,message})
 暂停  subagent({action:'interrupt',id})  恢复 subagent({action:'resume',id,message})  终止 subagent({action:'stop',id})
 详情  subagent({action:'guide',options:{topic:'tool-reference'}})

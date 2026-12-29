@@ -142,7 +142,7 @@ function parentCtx(runs) {
  * 布局树模拟器：真现 Rex 的 move / resize_pane / block close 语义（叶子级近似）。
  * runningRuns 里的 run 视为运行中；closeFailures 里的 pane 模拟 close 失败。
  */
-function harness({ runs = [], runningRuns = new Set(), statuses = {}, closeFailures = new Set() } = {}) {
+function harness({ runs = [], runningRuns = new Set(), doneRuns = new Set(), statuses = {}, closeFailures = new Set() } = {}) {
   const tempRoot = nextTempRoot();
   const knownRuns = [...runs];
   for (const run of runs) writeJournal(run);
@@ -200,7 +200,7 @@ function harness({ runs = [], runningRuns = new Set(), statuses = {}, closeFailu
       const owner = knownRuns.find((run) => run.pane === blockId);
       const running = owner && runningRuns.has(owner.index);
       const record = owner
-        ? { app: "pi", state: running ? "running" : "idle", msg: null }
+        ? { app: "pi", state: running ? "running" : doneRuns.has(owner.index) ? "done" : "idle", msg: null }
         : blockId === MAIN
           ? { app: "pi", state: "idle", msg: null }
           : { app: "shell", state: "idle", msg: null };
@@ -282,9 +282,9 @@ test("0→1→3：三次 layout 形成主 40% + 右侧上下三等分；完成�
   for (const run of runs) assert.ok(Math.abs(fractions.get(run.pane) - 0.2) < 0.001, `${run.pane}=${fractions.get(run.pane)}`);
   // 完成后 pane 保留：整个流程没有一次 close
   assert.equal(h.closeCalls.length, 0);
-  // 第一次 layout 的 move 是 right + 子 pane 60%
+  // 第一次 layout 的 move 是 right + 子 pane 50%（总 2 pane 主副各半）
   const firstMove = h.calls.find((c) => c[1] === "move");
-  assert.deepEqual(firstMove, ["rex", "move", runs[0].pane, "right", MAIN, "--ratio", "60", "-s", SESSION, "--autostart=false"]);
+  assert.deepEqual(firstMove, ["rex", "move", runs[0].pane, "right", MAIN, "--ratio", "50", "-s", SESSION, "--autostart=false"]);
   // 第三次的 move 是 below 右列末叶
   const moves = h.calls.filter((c) => c[1] === "move");
   assert.deepEqual(moves[2], ["rex", "move", runs[2].pane, "below", runs[1].pane, "--ratio", "50", "-s", SESSION, "--autostart=false"]);
@@ -339,6 +339,33 @@ test("完成后保留、下一次 dispatch 回收：终态 pane 被关，新 pan
   const fractions = leafFractions(tree);
   assert.ok(Math.abs(fractions.get(MAIN) - 0.4) < 0.001);
   for (const id of [runs[0].pane, runs[2].pane, fourth.pane]) assert.ok(Math.abs(fractions.get(id) - 0.2) < 0.001, `${id}=${fractions.get(id)}`);
+});
+
+test("program=done 且终态 complete：下一次 dispatch 回收 done pane", async () => {
+  // 实况证据：已完成 placed pi 的 program_status.state 是 done（schema 五值 idle/working/done/blocked/error）。
+  // done 只在归属+终态都通过后才放行回收；本例 run2 已 complete 且 program=done，应被回收。
+  const runs = [1, 2, 3].map(makeRun);
+  const h = harness({ runs, runningRuns: new Set([1, 3]), doneRuns: new Set([2]) });
+  await buildThree(h);
+  writeStatus(runs[1].public, "complete");
+  const fourth = makeRun(4);
+  h.place(fourth);
+  const out = await h.runtime.run({ action: "layout", run: fourth.public }, { ctx: parentCtx([...runs, fourth]) });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(out.reclaim.reclaimed.length, 1);
+  assert.equal(out.reclaim.reclaimed[0].pane_id, runs[1].pane);
+  assert.equal(out.reclaim.reclaimed[0].status, "complete");
+});
+
+test("program=done 但 status 非终态：不回收（done 单独不放行）", async () => {
+  const runs = [1, 2].map(makeRun);
+  const h = harness({ runs: [...runs, makeRun(3)], runningRuns: new Set([1]), doneRuns: new Set([2]), statuses: { [runs[1].public]: "running" } });
+  await buildThree(h, runs);
+  const third = makeRun(3);
+  const out = await h.runtime.run({ action: "layout", run: third.public }, { ctx: parentCtx([...runs, third]) });
+  assert.equal(out.ok, true, JSON.stringify(out));
+  assert.equal(out.reclaim.reclaimed.length, 0);
+  assert.ok(out.reclaim.kept.some((k) => k.pane_id === runs[1].pane && k.reason === "state:running"), JSON.stringify(out.reclaim.kept));
 });
 
 test("未知归属保护：右侧混入非本会话 pane 时拒绝 layout，foreign pane 与终态 pane 都不被误关", async () => {

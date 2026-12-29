@@ -5,7 +5,10 @@
 //   1. run 归属：journal（machine/target = local、session 一致）+ 父会话结构化绑定（rex.ts 核验）；
 //   2. 终态：`<tempRoot>/async-subagent-runs/<runId>/status.json` 为 complete / failed / stopped
 //      （判定逻辑在 rex-pane-reclaim.mjs 的 classifyRunStatus，本文件不复制）；
-//   3. pane 非运行中：program_status 里 app=pi 且 state 属 idle/exited/stopped。
+//   3. pane 非运行中：program_status 里 app=pi 且 state 属 idle/done/exited/stopped。
+//      done 可回收的依据：官方 schema 里 state 只有 idle/working/done/blocked/error 五值
+//      （未知值按 idle 对待），done 是程序自报「完成」而非 working/blocked；且本闸只在
+//      上面 1、2 两层（归属 + status.json 终态）都通过后才看这一层，单凭 done 不回收。
 // 关闭本身由固定 argv 的 `rex-pane-reclaim.mjs close` 子进程执行（close + 有界核验 gone），
 // 本扩展不发裸 `rex block close`。任何一步不确定 → 保留并如实报告，不重试；
 // 幂等由「pane 已消失即跳过、close 后核验 gone」保证。
@@ -61,8 +64,8 @@ const parseJsonLoose = (text: string): any => {
   }
 };
 
-/** pane 里程序处于这些状态才允许 close；running / blocked / 未知一律保留。 */
-const IDLE_PROGRAM_STATES = new Set(["idle", "exited", "stopped"]);
+/** pane 里程序处于这些状态才允许 close；working / blocked / error / 未知一律保留。 */
+const IDLE_PROGRAM_STATES = new Set(["idle", "done", "exited", "stopped"]);
 
 /**
  * 对已确认归属的右侧 pane 做一次惰性回收。只处理传入的 owned 清单；

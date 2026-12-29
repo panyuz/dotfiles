@@ -38,6 +38,13 @@ curl -sS -X POST "http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/
 - **Rex**：先查 `$REX_BLOCK`；Rex 1.0.1 无 `$REX_SESSION`（`-s "$REX_BLOCK"`）；沙盒屏蔽 `~/Library/Application Support` 下 `rex` 与 `server.sock` 时，单条 `rex` 命令申 `BypassSandbox: true`。核坐标用 `rex whoami/block ls/session inspect --json`；调 Pi 用 `rex split`/`window new` 加 `-- pi --name "🐙sub｜<职责>" --model magpie/auto/deepseek-flash --thinking low "<首任务>"`（仅复杂推理传 `--thinking high`）；查屏用 `rex capture`，回报用 `rex send` + `rex send-key enter`（`rex-report.mjs` 已随 rex-loop 精简删除）。
 - **Herdr**：编排用 `hc`，窗口布局用 `herdr-app do ...`；**禁裸 `herdr` / `herdr-app`**。
 
+## 结构化数据与 DuckDB
+
+- 结构化文件（CSV/TSV、JSON/NDJSON、Parquet、XLSX、SQLite、DuckDB）的读取与分析，默认优先 DuckDB CLI。当前项目有入口或项目文档时，先读项目文档，只走项目入口与项目启动脚本。
+- 项目入口带只读校验、串行或行数/字符上限时，项目规则优先，只走该入口。本条只定默认工具，不授予写权限，不覆盖项目只读、串行与授权规则。确需导出时只写项目临时目录，不写源数据目录。
+- 当前项目无 DuckDB 入口或文档时，先用原生只读工具读取。确需新建入口，先问用户，不自创全局 init、不装包。
+- 例外与有界输出：Office 文档编辑、需事务或高并发写入、专用 API 或专业查询走原生工具；非结构化文件用正常工具。大或敏感数据先聚合或抽样，并加 `LIMIT`。同一数据源串行执行；运行期不 `INSTALL`、不联网下扩展。
+
 ## 本机规则（macOS 硬红线）
 
 - remote git 失败（push/pull/SSH）即停不重试，提醒解锁 KeePassXC 并等确认。

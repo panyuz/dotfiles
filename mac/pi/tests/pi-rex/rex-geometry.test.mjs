@@ -5,9 +5,11 @@ import assert from "node:assert/strict";
 import {
   CHILD_SHARE_PCT,
   MAIN_SHARE,
+  MAIN_SHARE_TWO,
   RIGHT_MAX,
   canonicalShape,
   leafFractions,
+  mainShareForCount,
   panesForCount,
   parseLayoutTree,
   planNextMove,
@@ -24,12 +26,18 @@ const leaf = (id) => ({ block_id: id });
 const hsplit = (ratio, before, after) => ({ split: { direction: "horizontal", ratio, before, after } });
 const vsplit = (ratio, before, after) => ({ split: { direction: "vertical", ratio, before, after } });
 
-test("常量：主 40%、右列最多 3 个、子 pane 份额 60", () => {
+test("常量：总2 pane 主副各半、总3/4 pane 主40%、右列最多3个", () => {
   assert.equal(MAIN_SHARE, 0.4);
+  assert.equal(MAIN_SHARE_TWO, 0.5);
   assert.equal(RIGHT_MAX, 3);
   assert.equal(CHILD_SHARE_PCT, 60);
+  assert.equal(mainShareForCount(1), MAIN_SHARE);
+  assert.equal(mainShareForCount(2), 0.5);
+  assert.equal(mainShareForCount(3), 0.4);
+  assert.equal(mainShareForCount(4), 0.4);
+  assert.equal(mainShareForCount(5), null);
   assert.deepEqual(panesForCount(1), []);
-  assert.deepEqual(panesForCount(2), [0.4]);
+  assert.deepEqual(panesForCount(2), [0.5]);
   assert.ok(Math.abs(panesForCount(3)[0] - 0.4) < 1e-9);
   assert.equal(panesForCount(3)[1], 0.5);
   const four = panesForCount(4);
@@ -43,10 +51,12 @@ test("0→1→3：parse/canonical/plan 的渐进形状", () => {
   const c0 = canonicalShape(p0, MAIN);
   assert.equal(c0.ok, true);
   assert.deepEqual(c0.rightLeaves, []);
-  assert.deepEqual(planNextMove(p0, MAIN), { direction: "right", anchor: MAIN, ratioPct: 60 });
+  assert.deepEqual(planNextMove(p0, MAIN), { direction: "right", anchor: MAIN, ratioPct: 50 });
+  // 显式 childSharePct 仍可覆盖（旧调用兼容）
+  assert.deepEqual(planNextMove(p0, MAIN, 60), { direction: "right", anchor: MAIN, ratioPct: 60 });
 
-  // 1：主|子 横分（子份额 60 → 主 40）
-  const p1 = parseLayoutTree(hsplit(0.4, leaf(MAIN), leaf(R1)));
+  // 1：主|子 横分（总 2 pane → 主副各半 0.5）
+  const p1 = parseLayoutTree(hsplit(0.5, leaf(MAIN), leaf(R1)));
   const c1 = canonicalShape(p1, MAIN);
   assert.equal(c1.ok, true);
   assert.deepEqual(c1.rightLeaves, [R1]);
@@ -123,6 +133,22 @@ test("canonicalShape：形状不合预期给出原因，不猜", () => {
   // 缺 layout
   assert.equal(parseLayoutTree(null).ok, false);
   assert.equal(canonicalShape({ ok: false, reason: "layout-missing" }, MAIN).reason, "layout-missing");
+});
+
+test("单 pane：verifyRatios/resizePlan 不崩溃，天然通过且零 resize", () => {
+  const p0 = parseLayoutTree(leaf(MAIN));
+  assert.equal(verifyRatios(p0, MAIN).ok, true);
+  assert.deepEqual(resizePlan(p0, MAIN).resizes, []);
+  assert.equal(resizePlan(p0, MAIN).shape, "canonical");
+});
+
+test("总2 pane 偏比例：向 0.5 收敛而非 0.4", () => {
+  const tree = hsplit(0.4, leaf(MAIN), leaf(R1));
+  const parsed = parseLayoutTree(tree);
+  assert.equal(verifyRatios(parsed, MAIN).ok, false);
+  assert.deepEqual(resizePlan(parsed, MAIN).resizes.map((r) => r.ratio), [0.5]);
+  // 显式 mainShare 仍覆盖按数取份额（rex.ts 显式 ratio 兼容路径）
+  assert.equal(verifyRatios(parsed, MAIN, 0.4).ok, true);
 });
 
 test("planNextMove：形状不可解析返回 null", () => {

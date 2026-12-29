@@ -21,6 +21,13 @@
 - 禁装系统级软件（`pip install`、`npm -g`、`brew install`）。
 - Python 只用 `uv`，禁系统 `python3`。Node 在项目内用 `bun`/`bunx`/`npx`。
 
+## 结构化数据与 DuckDB
+
+- 结构化文件（CSV/TSV、JSON/NDJSON、Parquet、XLSX、SQLite、DuckDB）的读取与分析，默认优先 DuckDB CLI。当前项目有入口或项目文档时，先读项目文档，只走项目入口与项目启动脚本。
+- 项目入口带只读校验、串行或行数/字符上限时，项目规则优先，只走该入口。本条只定默认工具，不授予写权限，不覆盖项目只读、串行与授权规则。确需导出时只写项目临时目录，不写源数据目录。
+- 当前项目无 DuckDB 入口或文档时，先用原生只读工具读取。确需新建入口，先问用户，不自创全局 init、不装包。
+- 例外与有界输出：Office 文档编辑、需事务或高并发写入、专用 API 或专业查询走原生工具；非结构化文件用正常工具。大或敏感数据先聚合或抽样，并加 `LIMIT`。同一数据源串行执行；运行期不 `INSTALL`、不联网下扩展。
+
 ## Unraid 文件传输
 
 Unraid 文件传输优先使用 SMB 工具 `bun /Users/panyu/Documents/github/comtools/scripts/unraid-smb/unraid-smb.mjs`。

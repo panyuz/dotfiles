@@ -1,0 +1,21 @@
+# Leaf 键位（真源；~/.config/leaf/config.toml 为指向本文件的 symlink）。
+# 需求：Leaf 在 Rex 浮层（Yazi opener，focus=true）内按 Esc 关闭浮层并返回 Yazi，
+# 不影响其他窗口与 Yazi 自身的 Esc（本文件只改 Leaf 进程内的键位）。
+# Leaf 本体拒绝同一键双绑（leaf config check 会报错），故每表 Esc 只归一：
+# - reader：escape 默认即“清工具/选区/搜索，无状态时退出”，保持并显式钉住；
+# - sheet：esc 从 escape（清选区/筛选、永不退出）改归 quit，Esc 必关浮层；
+# - db：esc 从 back（关视图/清选区、永不退出）改归 quit，Esc 必关浮层；
+# - audio：quit 默认已含 esc，显式钉住。
+[keys.reader]
+escape = ["esc"]
+
+[keys.sheet]
+quit = ["q", "ctrl+c", "esc"]
+escape = []
+
+[keys.db]
+quit = ["q", "ctrl+c", "esc"]
+back = []
+
+[keys.audio]
+quit = ["q", "esc", "ctrl+c"]

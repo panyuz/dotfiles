@@ -8,7 +8,7 @@
 //   enable   显式开启本 tab 的同屏准入（默认关闭；回报“同屏已启用”，不动布局）
 //   disable  显式关闭本 tab 的同屏准入（回报“同屏已关闭”）
 //   layout   「显式同屏」时才用的安全辅助：把一条**已验证归属**的原生子 tab 并排到主 block 旁。
-//            目标几何（用户明确要求）：主 pane 40%、右侧 60%、右列最多 3 个上下等分；
+//            目标几何（用户明确要求）：总 2 pane 时主副各 50%；总 3/4 pane 时主 40%、右侧 60%、右列上下等分，最多 4 pane；
 //            放置前先惰性回收右侧已终态的同屏 pane（complete/failed/stopped），完成任务后的
 //            pane 平时保留可查看，等下一次同屏派发才腾位。比例常量与布局算法只在
 //            `skills/rex-loop/scripts/rex-geometry.mjs`，终态判定与 close 只在
@@ -52,6 +52,7 @@ import {
   CHILD_SHARE_PCT,
   RIGHT_MAX,
   canonicalShape,
+  mainShareForCount,
   parseLayoutTree,
   planNextMove,
   resizePlan,
@@ -122,7 +123,9 @@ export function checkRunId(value: unknown): string {
   return run;
 }
 
-/** 分栏比例：子 pane（移动方）占主|右横分的百分比，1–99；默认 60 = 主 40%（见 rex-geometry.mjs）。 */
+/** 分栏比例（回退路径与显式覆盖）：子 pane（移动方）占主|右横分的百分比，1–99。
+ *  默认值 60 只在形状不可解析的保守回退路径用； canonical 路径未显式传 ratio 时
+ *  按总 pane 数取份额（见 rex-geometry.mjs 的 mainShareForCount）。 */
 export function checkRatio(value: unknown): number {
   if (value === undefined || value === null || value === "") return CHILD_SHARE_PCT;
   const n = Number(value);
@@ -784,9 +787,11 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
     let runId: string;
     let side: Side;
     let ratio: number;
+    let ratioExplicit = false;
     try {
       runId = checkRunId(params.run);
       side = checkSide(params.side);
+      ratioExplicit = params.ratio !== undefined && params.ratio !== null && params.ratio !== "";
       ratio = checkRatio(params.ratio);
     } catch (error) {
       return fail("invalid-params", (error as Error).message);
@@ -964,7 +969,7 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
     }
 
     // ── 放置：形状可解析时按几何计划（首块 right 主块、后续 below 右列末叶），否则保守回退 ──
-    const plan = shapeNow.ok ? planNextMove(layerNow?.parsed as any, mainBlock, ratio) : null;
+    const plan = shapeNow.ok ? planNextMove(layerNow?.parsed as any, mainBlock, ratioExplicit ? ratio : undefined) : null;
     const moveArgs = plan
       ? ["move", placed.paneId, plan.direction, plan.anchor, "--ratio", String(plan.ratioPct), "-s", sessionId, "--autostart=false"]
       : ["move", placed.paneId, side, mainBlock, "--ratio", String(ratio), "-s", sessionId, "--autostart=false"];
@@ -1006,7 +1011,10 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
     const finalWindowBlocks = afterBlocks.filter((entry) => entry.window_id === childAfter?.window_id);
 
     // ── 等分：几何 helper 出 resize 计划（先深后浅），执行后复查；形状/比例不合预期只报告 ──
-    const mainShare = 1 - ratio / 100;
+    // 未显式传 ratio 时按最终总 pane 数取主份额（2 pane 主副各半，3/4 pane 主 40%）；
+    // 显式 ratio 保持旧语义（子份额 → 主份额），兼容既有调用与测试。
+    const mainShare = ratioExplicit ? 1 - ratio / 100 : (mainShareForCount(finalWindowBlocks.length) ?? 1 - ratio / 100);
+    const effectiveRatio = Math.round((1 - mainShare) * 100);
     const layerAfter = findMainLayer(after.view, mainWindow, mainBlock);
     const balance: Record<string, unknown> = { attempted: false };
     let balancedView = after;
@@ -1088,7 +1096,7 @@ export function createRexRuntime(options: RexRuntimeOptions = {}) {
       child_block: placed.paneId,
       run_id: runId,
       side: plan ? plan.direction : side,
-      ratio,
+      ratio: effectiveRatio,
       native_session_id: placed.nativeSessionId,
       pane_count: finalWindowBlocks.length,
       moved_from: placed.tabId,
@@ -1171,7 +1179,7 @@ export const parameters = {
         "layout：本次原生放置返回的 run id（父 runId 或完整日志名；必须是本会话启动的 run；不接受 block、window 或 label）",
     },
     side: { type: "string", enum: [...SIDES], description: "layout：并排方向（默认 right）" },
-    ratio: { type: "number", description: "layout：子 pane 占主|右横分的百分比（1–99，默认 60 = 主 40%；右列上下等分固定）" },
+    ratio: { type: "number", description: "layout：子 pane 占主|右横分的百分比（1–99；不传时按总 pane 数：2 pane 主副各 50%，3–4 pane 主 40% 右列等分）" },
   },
   required: ["action"],
   additionalProperties: false,
@@ -1199,7 +1207,7 @@ const GUIDELINES = [
 export const REX_ROUTING_LINES = [
   "Default: background subagents. Rex-visible needs tab consent: rex_loop({action:'enable'}) first, then subagent({agent, task, async: true, options: { machine: 'local' }}).",
   "Placement owns pane, bridge, steer/interrupt/stop and reporting; no second dispatch path. interrupt pauses (resumable), stop terminates.",
-  "rex_loop: context, status, rename, enable/disable (per-tab consent, off by default), layout (this session's run id only; main 40% + up to three equal right panes).",
+  "rex_loop: context, status, rename, enable/disable (per-tab consent, off by default), layout (own run id only; 2 panes 50/50, 3-4 main 40% + equal rights, max 4).",
   "Finished same-screen panes stay visible; next layout reclaims terminal (complete/failed/stopped), parent-bound panes before placing; one attempt, failures reported.",
   "Child tab/pane labels auto-name to 🐙sub + sessionName/label (or agent + run id); never overwrite manual renames or the shared main tab; peers name only their own session.",
 ];

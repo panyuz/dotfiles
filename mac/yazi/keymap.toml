@@ -1,0 +1,14 @@
+# ── 键位增强 ────────────────────────────────
+# 在默认键位基础上追加，不覆盖原有功能
+
+[mgr]
+prepend_keymap = [
+  # T: 最大化/恢复预览面板（看文件变动时切全屏预览）
+  { on = "T", run = "plugin toggle-pane max-preview", desc = "Maximize or restore the preview pane" },
+  # Backspace: 切换隐藏文件显示
+  { on = "<Backspace>", run = "hidden toggle", desc = "Toggle hidden files" },
+  # g u: 挂载 Unraid SMB 到 ~/Volumes/unraid-<share> 并进入；已挂载（来源/类型核对一致）则直接进入；挂载点被异源占用则拒绝
+  # g U: 确认后普通卸载该 SMB 挂载（占用时 umount 失败即提示离开后重试，不会自动强制卸载）
+  { on = [ "g", "u" ], run = "plugin unraid-mount -- mount", desc = "Mount Unraid SMB and enter it" },
+  { on = [ "g", "U" ], run = "plugin unraid-mount -- unmount", desc = "Unmount Unraid SMB" },
+]

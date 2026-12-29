@@ -17,14 +17,15 @@ test('帮助同时列出原生放置和布局',()=>{
 });
 test('预览与重复执行均不发写命令',async()=>{
   assert.equal((await arrange(4,false,()=>one,assert.fail)).add,3);
-  // 目标几何（rex-geometry.mjs）：主 40%，右列上下等分。
+  // 目标几何（rex-geometry.mjs）：总2 pane 主副各半；总3/4 时主 40%，右列上下等分。
   assert.equal((await arrange(4,true,()=>four(.4,1/3),assert.fail)).add,0);
 });
 test('只增加空窗格，每次 split 后把偏离比例调回目标',async()=>{
-  // 目标（共享几何）：主 .4；右列纵分等分。每次 split 后 resizePlan 先深后浅把偏离调回。
-  const two40 = view(split(a,b,'horizontal',.4),['a','b']);
+  // 加第2 pane 后仍 50/50；加第3 pane 后横分调到主40%，加第4 pane 后右列纵分调到 1/3。
+  const two50 = view(split(a,b,'horizontal',.5),['a','b']);
+  const three50h = view(split(a,split(b,c,'vertical'),'horizontal',.5),['a','b','c']);
   const three40 = view(split(a,split(b,c,'vertical'),'horizontal',.4),['a','b','c']);
-  const views = [one,one,two,two40,two40,three40,three40,three40,four(.4,.5),four(.4,1/3)];
+  const views = [one,one,two,two50,two50,three50h,three40,three40,four(.4,.5),four(.4,1/3)];
   const ids=['b','c','d']; const ratios=[];
   const result=await arrange(4,true,()=>views.shift(),args=>{
     if(args[0]==='split'){
