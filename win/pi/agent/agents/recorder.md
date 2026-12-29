@@ -2,8 +2,6 @@
 name: recorder
 description: 📝 轻量低思考状态记录员：只维护任务记录 TODO.md、决策链与维护备忘草稿，省主模型 token
 advertise: true
-model: magpie/opencode-go/muse-ember-1.1
-thinking: medium
 tools: read, write, edit
 extensions:
 inheritProjectContext: false
