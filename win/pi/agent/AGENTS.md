@@ -7,7 +7,7 @@
 
 ## 本机路径
 
-- 坚果云同步目录：`C:\Users\smart\Nutstore\1`（用户 `panyuz@outlook.com`）。个人同步文件在 `C:\Users\smart\Nutstore\1\我的坚果云\` 下。
+- 坚果云同步目录：`C:\Users\smart\Documents\02信农工作`（用户 `panyuz@outlook.com`；`Nutstore\1` 下的 `02信农工作.lnk` 是指向它的快捷方式）。
 
 ## 执行与委派
 
