@@ -23,6 +23,7 @@ link "$DOTFILES/mac/herdr/config.toml"       "$HOME/.config/herdr/config.toml"
 link "$DOTFILES/mac/pi/agent/AGENTS.md"      "$HOME/.pi/agent/AGENTS.md"
 link "$DOTFILES/mac/antigravity/AGENTS.md"   "$HOME/.gemini/AGENTS.md"
 link "$DOTFILES/mac/antigravity/AGENTS.md"   "$HOME/.gemini/config/AGENTS.md"
+link "$DOTFILES/mac/antigravity/agy-rename"  "$HOME/.local/bin/agy-rename"
 
 # zsh + starship（2026-10-16 纳入，shell 侧配置也进仓库，换机可恢复）：
 #   ~/.zshrc = 交互式 shell 全部配置（别名、eza 颜色 EZA_COLORS、starship init、herdr 标题钩子）
@@ -95,11 +96,11 @@ for skill_dir in "$DOTFILES"/mac/skills/*/; do
   case "$name" in
     herdr-dispatch|herdr-swarm) continue ;;
   esac
-  # herdr-app-agy 与 rex-loop-agy 专供 agy（Pi 侧在全局 AGENTS.md 约定现取，无需静态 skill）
-  if [ "$name" != "herdr-app-agy" ] && [ "$name" != "rex-loop-agy" ]; then
+  # herdr-app-agy 专供 agy（Pi 侧在全局 AGENTS.md 约定现取，无需静态 skill）
+  if [ "$name" != "herdr-app-agy" ]; then
     link "${skill_dir%/}" "$HOME/.pi/agent/skills/$name"
   fi
-  # Pi 专属 Loop 技能跳过向 agy 部署；rex-loop-agy 专供 agy 部署
+  # Pi 专属 Loop 技能跳过向 agy 部署
   case "$name" in
     rex-loop|herdr-loop) continue ;;
   esac
@@ -107,6 +108,11 @@ for skill_dir in "$DOTFILES"/mac/skills/*/; do
     link "${skill_dir%/}" "$HOME/.gemini/antigravity-cli/skills/$name"
   fi
 done
+
+# 2026-12-30：rex-loop-agy 已移除，清理旧部署链接
+if [ -L "$HOME/.gemini/antigravity-cli/skills/rex-loop-agy" ]; then
+  rm "$HOME/.gemini/antigravity-cli/skills/rex-loop-agy"
+fi
 
 # Rex 官方基础技能（由 rex skill setup 安装至 ~/.agents/skills/rex）：同步软链供 AGY 发现
 if [ -d "$HOME/.agents/skills/rex" ] && [ -d "$HOME/.gemini/antigravity-cli" ]; then

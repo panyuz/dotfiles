@@ -5,6 +5,8 @@
 prepend_keymap = [
   # T: 最大化/恢复预览面板（看文件变动时切全屏预览）
   { on = "T", run = "plugin toggle-pane max-preview", desc = "Maximize or restore the preview pane" },
+  # t p: 切换隐藏/恢复右侧预览面板（min-preview 在 0 与 yazi.toml 配置 ratio 间切换，恢复原布局）
+  { on = [ "t", "p" ], run = "plugin toggle-pane min-preview", desc = "Show or hide the preview pane" },
   # Backspace: 切换隐藏文件显示
   { on = "<Backspace>", run = "hidden toggle", desc = "Toggle hidden files" },
   # g u: 挂载 Unraid SMB 到 ~/Volumes/unraid-<share> 并进入；已挂载（来源/类型核对一致）则直接进入；挂载点被异源占用则拒绝

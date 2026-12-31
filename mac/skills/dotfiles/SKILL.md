@@ -19,7 +19,7 @@ dotfiles/
 │   ├── starship/starship.toml # 提示符主题（symlink 到 ~/.config/starship.toml，gruvbox-rainbow 预设）
 │   ├── yazi/{yazi,keymap,theme}.toml,init.lua,leaf-open.sh,unraid-mount.sh,plugins/unraid-mount.yazi/ # Yazi 配置（symlink 到 ~/.config/yazi/；其余 plugins/flavors/package.toml 由 ya pkg 本机维护）
 │   ├── pi/agent/AGENTS.md    # pi 全局指令（symlink 到 ~/.pi/agent/AGENTS.md）
-│   ├── antigravity/AGENTS.md # agy 全局指令（symlink 到 ~/.gemini/AGENTS.md 与 ~/.gemini/config/AGENTS.md）
+│   ├── antigravity/{AGENTS.md,agy-rename} # agy 全局指令（symlink 到 ~/.gemini/AGENTS.md 与 ~/.gemini/config/AGENTS.md）与单命令改名工具（symlink 到 ~/.local/bin/agy-rename）
 │   └── skills/<name>/        # 全局 skill 真源（目录级 symlink → ~/.pi/agent/skills/ 与 ~/.gemini/antigravity-cli/skills/）
 ├── win/                       # Windows 占位（install.ps1）
 ├── shared/                    # 跨平台配置占位

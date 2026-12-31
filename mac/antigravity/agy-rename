@@ -1,0 +1,428 @@
+#!/usr/bin/env node
+"use strict";
+
+/**
+ * agy-rename — Antigravity 主代理单命令同步命名工具。
+ *
+ * 一次调用同步：
+ *   1. AGY 对话标题（localhost UpdateConversation）
+ *   2. Rex 当前主 Tab 标签（rex window rename，禁碰 rex session rename，改前读/改后核）
+ *   3. Herdr 当前 Tab 与 label（存在 HC_TERMINAL_ID 时；多终端共享 Tab 跳过改 Tab 名）
+ *
+ * 零外部依赖；全部子进程走 execFileSync 参数数组，不经 shell；子代理/peer 自动拒绝。
+ */
+
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+
+const MAX_NAME_CHARS = 60;
+const TIMEOUT_MS = 5000;
+const FULL_ID = {
+  session: /^session:[0-9a-f-]{8,}$/i,
+  window: /^window:[0-9a-f-]{8,}$/i,
+  block: /^block:[0-9a-f-]{8,}$/i,
+};
+const LOCAL_HC_ID = /^t[0-9a-z]+$/;
+const LOCAL_LS_ADDR = /^(localhost|127\.0\.0\.1):(\d{1,5})$/;
+
+function checkDisplayName(raw) {
+  const str = String(raw ?? "");
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(str)) {
+    throw new Error("名称必须为单行且不可包含控制字符");
+  }
+  const name = str.replace(/\s+/g, " ").trim();
+  if (!name) throw new Error("缺少任务名称（示例：agy-rename \"🔍 调研主题\"）");
+  if ([...name].length > MAX_NAME_CHARS) {
+    throw new Error(`名称超过 ${MAX_NAME_CHARS} 字符`);
+  }
+  return name;
+}
+
+function checkSubagentGuard(env) {
+  const convId = (env.ANTIGRAVITY_CONVERSATION_ID || "").trim();
+  const rootId = (env.ANTIGRAVITY_ROOT_CONVERSATION_ID || "").trim();
+  if (convId && rootId && convId !== rootId) {
+    return "检测到 AGY 子代理上下文（CONVERSATION_ID ≠ ROOT_CONVERSATION_ID），禁止改名";
+  }
+  if (env.PI_SUBAGENT_CHILD === "1" || env.PI_ORCHESTRATOR_CHILD === "1") {
+    return "检测到子代理进程标记，禁止改名";
+  }
+  if (env.PI_LOOP_ROLE === "peer") {
+    return "PI_LOOP_ROLE=peer 禁止改主会话与主 Tab 名";
+  }
+  return null;
+}
+
+function parseArgs(argv) {
+  let json = false;
+  let dryRun = false;
+  let help = false;
+  const positional = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--") {
+      positional.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg === "--json") json = true;
+    else if (arg === "--dry-run") dryRun = true;
+    else if (arg === "-h" || arg === "--help") help = true;
+    else if (arg.startsWith("-")) throw new Error(`未知参数：${arg}`);
+    else positional.push(arg);
+  }
+  return { json, dryRun, help, rawName: positional.join(" ") };
+}
+
+function isExecutable(filePath) {
+  if (!filePath) return false;
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveRexBin(env) {
+  if (env.REX_BIN_DIR) {
+    const candidate = path.join(env.REX_BIN_DIR, "rex");
+    if (isExecutable(candidate)) return candidate;
+  }
+  return "rex";
+}
+
+function resolveLocalBin(name) {
+  const local = path.join(os.homedir(), ".local", "bin", name);
+  return isExecutable(local) ? local : name;
+}
+
+function defaultExec(bin, args, timeout = TIMEOUT_MS) {
+  try {
+    const stdout = execFileSync(bin, args, {
+      encoding: "utf8",
+      timeout,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { ok: true, stdout, stderr: "", code: 0 };
+  } catch (err) {
+    const stderr = typeof err.stderr === "string" ? err.stderr : String(err.message || err);
+    const stdout = typeof err.stdout === "string" ? err.stdout : "";
+    const code = typeof err.status === "number" ? err.status : null;
+    return { ok: false, stdout, stderr: stderr.trim().slice(0, 240), code };
+  }
+}
+
+function defaultHttpPost(hostname, port, reqPath, headers, body, timeout = TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const req = http.request(
+      { hostname, port, path: reqPath, method: "POST", headers, timeout },
+      (res) => {
+        let data = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          if (data.length < 65536) data += chunk;
+        });
+        res.on("end", () => {
+          resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, statusCode: res.statusCode, body: data });
+        });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("request timeout"));
+    });
+    req.on("error", (err) => {
+      resolve({ ok: false, statusCode: null, error: String(err.message || err).slice(0, 200) });
+    });
+    req.write(body);
+    req.end();
+  });
+}
+
+function parseJsonSafe(text) {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: false, value: null };
+  }
+}
+
+async function renameAgy(name, env, opts) {
+  const addr = (env.ANTIGRAVITY_LS_ADDRESS || "").trim();
+  const token = (env.ANTIGRAVITY_CSRF_TOKEN || "").trim();
+  const convId = (env.ANTIGRAVITY_CONVERSATION_ID || "").trim();
+  if (!addr || !token || !convId) {
+    return { status: "skipped", reason: "no-agy-env" };
+  }
+  const match = LOCAL_LS_ADDR.exec(addr);
+  if (!match) {
+    return { status: "error", detail: `ANTIGRAVITY_LS_ADDRESS 非本机地址：${addr}`, hint: "请使用 /rename" };
+  }
+  if (opts.dryRun) {
+    return { status: "dry-run", conversation_id: convId, requested: name };
+  }
+
+  const [, hostname, portStr] = match;
+  const payload = JSON.stringify({ conversationId: convId, annotations: { title: name } });
+  const res = await opts.httpPost(
+    hostname,
+    Number(portStr),
+    "/product.v1.ConversationService/UpdateConversation",
+    {
+      "Content-Type": "application/json",
+      "Connect-Protocol-Version": "1",
+      "x-antigravity-csrf-token": token,
+      "Content-Length": Buffer.byteLength(payload),
+    },
+    payload,
+    TIMEOUT_MS
+  );
+  if (!res.ok) {
+    const detail = res.error || `HTTP ${res.statusCode} ${String(res.body || "").trim().slice(0, 160)}`;
+    return { status: "error", detail, hint: "不可达时请提示用户使用 /rename" };
+  }
+  const parsed = parseJsonSafe(res.body);
+  const actual = parsed.ok ? parsed.value?.annotations?.title : undefined;
+  if (actual !== undefined && actual !== name) {
+    return { status: "unverified", requested: name, after: actual };
+  }
+  return { status: "ok", conversation_id: convId, title: actual ?? name };
+}
+
+function readRexWindowLabel(rexBin, sessionId, windowId, execFn) {
+  const res = execFn(rexBin, ["window", "inspect", "-s", sessionId, windowId, "--json"]);
+  if (!res.ok) return { ok: false, detail: res.stderr || "window inspect 失败" };
+  const parsed = parseJsonSafe(res.stdout);
+  if (!parsed.ok || typeof parsed.value?.label !== "string") {
+    return { ok: false, detail: "window inspect 未返回有效 label" };
+  }
+  return { ok: true, label: parsed.value.label };
+}
+
+function renameRex(name, env, opts) {
+  const expectedBlock = (env.REX_BLOCK || "").trim();
+  if (!expectedBlock) {
+    return { status: "skipped", reason: "no-rex-env" };
+  }
+  if (!FULL_ID.block.test(expectedBlock)) {
+    return { status: "error", detail: "REX_BLOCK 不是完整 block UUID，停止改名" };
+  }
+  if (opts.dryRun) {
+    return { status: "dry-run", block_id: expectedBlock, requested: name };
+  }
+
+  const rexBin = resolveRexBin(env);
+  const who = opts.exec(rexBin, ["whoami", "--json"]);
+  if (!who.ok) {
+    return { status: "error", detail: `rex whoami 失败：${who.stderr || "unknown"}` };
+  }
+  const whoJson = parseJsonSafe(who.stdout);
+  if (!whoJson.ok || !whoJson.value) {
+    return { status: "error", detail: "rex whoami 输出不是合法 JSON" };
+  }
+  const { session_id: sessionId, window_id: windowId, block_id: blockId } = whoJson.value;
+  if (
+    blockId !== expectedBlock ||
+    !FULL_ID.session.test(String(sessionId || "")) ||
+    !FULL_ID.window.test(String(windowId || ""))
+  ) {
+    return { status: "error", detail: "rex whoami 坐标与 REX_BLOCK 不一致，停止改名" };
+  }
+
+  const before = readRexWindowLabel(rexBin, sessionId, windowId, opts.exec);
+  if (!before.ok) {
+    return { status: "error", detail: `改前读取主 Tab 失败：${before.detail}`, window_id: windowId };
+  }
+  if (before.label === name) {
+    return { status: "unchanged", session_id: sessionId, window_id: windowId, label: name };
+  }
+
+  const renamed = opts.exec(rexBin, ["window", "rename", "-s", sessionId, windowId, name]);
+  if (!renamed.ok) {
+    return {
+      status: "error",
+      detail: `rex window rename 失败：${renamed.stderr || "unknown"}`,
+      window_id: windowId,
+      before: before.label,
+    };
+  }
+
+  const after = readRexWindowLabel(rexBin, sessionId, windowId, opts.exec);
+  if (!after.ok || after.label !== name) {
+    return {
+      status: "unverified",
+      window_id: windowId,
+      before: before.label,
+      after: after.ok ? after.label : null,
+      requested: name,
+    };
+  }
+  return { status: "ok", session_id: sessionId, window_id: windowId, before: before.label, label: after.label };
+}
+
+function findHerdrTerminal(appBin, hcId, execFn) {
+  const res = execFn(appBin, ["ls", "--json"]);
+  if (!res.ok) return { ok: false, detail: `herdr-app ls 失败：${res.stderr || "unknown"}` };
+  const parsed = parseJsonSafe(res.stdout);
+  if (!parsed.ok || !Array.isArray(parsed.value?.spaces)) {
+    return { ok: false, detail: "herdr-app ls 输出不是合法 JSON" };
+  }
+  for (const space of parsed.value.spaces) {
+    for (const tab of Array.isArray(space?.tabs) ? space.tabs : []) {
+      const terms = Array.isArray(tab?.terminals) ? tab.terminals : [];
+      if (terms.some((t) => String(t?.terminal || "") === hcId)) {
+        return {
+          ok: true,
+          tab_id: String(tab?.id || ""),
+          tab_name: typeof tab?.name === "string" ? tab.name : "",
+          shared: terms.length > 1,
+        };
+      }
+    }
+  }
+  return { ok: false, detail: `herdr-app ls 未找到终端 ${hcId}` };
+}
+
+function renameHerdr(name, env, opts) {
+  const hcId = (env.HC_TERMINAL_ID || "").trim();
+  if (!hcId) {
+    return { status: "skipped", reason: "no-herdr-env" };
+  }
+  if (!LOCAL_HC_ID.test(hcId)) {
+    return { status: "error", detail: `HC_TERMINAL_ID 不是本机终端地址：${hcId}` };
+  }
+  if (opts.dryRun) {
+    return { status: "dry-run", terminal_id: hcId, requested: name };
+  }
+
+  const appBin = resolveLocalBin("herdr-app");
+  const hcBin = resolveLocalBin("hc");
+  const found = findHerdrTerminal(appBin, hcId, opts.exec);
+  if (!found.ok || !found.tab_id) {
+    return { status: "error", detail: found.detail || "未找到 Herdr tab" };
+  }
+
+  let tabStatus = "unchanged";
+  if (found.shared) {
+    tabStatus = "skipped-shared";
+  } else if (found.tab_name !== name) {
+    const ren = opts.exec(appBin, ["do", "tab.rename", "--id", found.tab_id, "--name", name]);
+    if (!ren.ok) {
+      return { status: "error", detail: `herdr-app tab.rename 失败：${ren.stderr || "unknown"}`, tab_id: found.tab_id };
+    }
+    const post = findHerdrTerminal(appBin, hcId, opts.exec);
+    if (!post.ok || post.tab_name !== name) {
+      return {
+        status: "unverified",
+        tab_id: found.tab_id,
+        before: found.tab_name,
+        after: post.ok ? post.tab_name : null,
+        requested: name,
+      };
+    }
+    tabStatus = "ok";
+  }
+
+  const lbl = opts.exec(hcBin, ["label", hcId, `where=${name}`]);
+  if (!lbl.ok) {
+    return { status: "error", detail: `hc label 失败：${lbl.stderr || "unknown"}`, tab_id: found.tab_id, tab: tabStatus };
+  }
+  return {
+    status: tabStatus === "ok" ? "ok" : "unchanged",
+    terminal_id: hcId,
+    tab_id: found.tab_id,
+    tab: tabStatus,
+    label: name,
+  };
+}
+
+async function runRename(argv, env = process.env, deps = {}) {
+  const execFn = deps.exec || defaultExec;
+  const httpPostFn = deps.httpPost || defaultHttpPost;
+
+  let parsed;
+  try {
+    parsed = parseArgs(argv);
+  } catch (err) {
+    return { exitCode: 1, output: { ok: false, error: err.message } };
+  }
+  if (parsed.help) {
+    return {
+      exitCode: 0,
+      helpText:
+        "用法：agy-rename [--json] [--dry-run] \"<Emoji> <任务中文名>\"\n" +
+        "同步命名当前 AGY 对话、Rex 主 Tab（不改 session 名）及 Herdr Tab/label。",
+    };
+  }
+
+  const guardErr = checkSubagentGuard(env);
+  if (guardErr) {
+    return { exitCode: 1, output: { ok: false, code: "subagent-forbidden", error: guardErr }, json: parsed.json };
+  }
+
+  let name;
+  try {
+    name = checkDisplayName(parsed.rawName);
+  } catch (err) {
+    return { exitCode: 1, output: { ok: false, code: "invalid-name", error: err.message }, json: parsed.json };
+  }
+
+  const opts = { dryRun: parsed.dryRun, exec: execFn, httpPost: httpPostFn };
+  const agy = await renameAgy(name, env, opts);
+  const rex = renameRex(name, env, opts);
+  const herdr = renameHerdr(name, env, opts);
+
+  const channels = { agy, rex, herdr };
+  const failed = Object.entries(channels).filter(([, r]) => r.status === "error" || r.status === "unverified");
+  const ok = failed.length === 0;
+  return {
+    exitCode: ok ? 0 : 1,
+    json: parsed.json,
+    output: { ok, name, channels },
+  };
+}
+
+function formatSummary(result) {
+  if (!result.output.ok && result.output.error) {
+    return `agy-rename 失败：${result.output.error}`;
+  }
+  const { name, channels } = result.output;
+  const parts = Object.entries(channels)
+    .filter(([, r]) => r.status !== "skipped")
+    .map(([k, r]) => {
+      if (r.status === "ok" || r.status === "unchanged" || r.status === "dry-run") {
+        return `${k}:${r.status}`;
+      }
+      const extra = r.detail || `after=${JSON.stringify(r.after)}`;
+      return `${k}:${r.status}(${extra})`;
+    });
+  if (parts.length === 0) return `agy-rename "${name}"（无活跃 AGY/Rex/Herdr 环境，已跳过）`;
+  return `agy-rename "${name}" -> ${parts.join(", ")}`;
+}
+
+async function main() {
+  const result = await runRename(process.argv.slice(2), process.env);
+  if (result.helpText) {
+    process.stdout.write(`${result.helpText}\n`);
+    process.exit(0);
+  }
+  const text = result.json ? JSON.stringify(result.output, null, 2) : formatSummary(result);
+  (result.exitCode === 0 ? process.stdout : process.stderr).write(`${text}\n`);
+  process.exit(result.exitCode);
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  checkDisplayName,
+  checkSubagentGuard,
+  parseArgs,
+  runRename,
+  formatSummary,
+};
